@@ -51,20 +51,28 @@ export function startupStore(config, revision) {
   const signature = createHash('sha256').update(JSON.stringify([
     config.lan, config.proxy, config.relay, config.tls, config.adminOrigin, ...(revision ? [revision] : []),
   ])).digest('hex')
+  // 关闭时保留上次确认的网卡供页面回显，只有启用记录可以触发恢复。
+  let selection
   return {
+    get selection() { return selection },
     load() {
       const data = store.load()
-      if (data === undefined || data?.enabled === false) return
-      if (data?.version !== 1 || data.enabled !== true || data.signature !== signature ||
+      if (data === undefined) return
+      selection = []
+      if (data?.enabled === false && data.signature !== signature) return
+      if (data?.version !== 1 || typeof data.enabled !== 'boolean' || data.signature !== signature ||
           !Array.isArray(data.bindings) || Boolean(data.bindings.length) !== Boolean(config.lan) ||
           data.bindings.some(row => !privateAddress(row?.host) || typeof row.name !== 'string' || !row.name)) {
         throw new Error('入口记录无效或配置已变更')
       }
-      return data.bindings.map(({ host, name }) => ({ host, name }))
+      selection = data.bindings.map(({ host, name }) => ({ host, name }))
+      if (data.enabled) return selection
     },
     save(bindings) {
-      store.save(bindings ? { version: 1, enabled: true, signature, bindings: bindings.map(({ host, name }) => ({ host, name })) }
+      const next = bindings?.map(({ host, name }) => ({ host, name })) ?? selection
+      store.save(bindings || next?.length ? { version: 1, enabled: Boolean(bindings), signature, bindings: next }
         : { version: 1, enabled: false })
+      selection = next
     },
   }
 }

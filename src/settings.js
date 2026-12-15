@@ -2,16 +2,37 @@ import { dirname, join } from 'node:path'
 import { DirectConfigError, lanAccess } from './direct.js'
 import { validateNodes } from './entry.js'
 import { publicOrigin } from './gateway.js'
+import { privateAddress } from './network.js'
 import { uplinkAddress } from './uplink.js'
 
-const fields = ['proxyOrigin', 'relayOrigins', 'pagesOrigin', 'allowIps', 'lanOrigin']
+const fields = ['proxyOrigin', 'relayOrigins', 'pagesOrigin', 'allowIps', 'lanOrigin', 'manualIps']
 const splitList = text => text.split(/[,，\s]+/).filter(Boolean)
 
-// 只接受表单的公开地址和来源 IP。数据目录、证书路径和管理域名由宿主决定。
+function prepareBindings(input, settings) {
+  const rows = input.lanBindings ?? []
+  if (!Array.isArray(rows) || rows.length > 256 || rows.some(row => !privateAddress(row?.host) ||
+      typeof row.name !== 'string' || !row.name || row.name.length > 256)) throw new DirectConfigError('请选择有效的本机内网 IP。')
+  const scanned = rows.map(({ host, name }) => ({ host: privateAddress(host), name }))
+  const manual = splitList(settings.manualIps ?? '').map(privateAddress)
+  if (manual.some(host => !host) || (settings.manualIps && !manual.length)) {
+    throw new DirectConfigError('请填写本机的内网 IP，不带协议、端口或网段。')
+  }
+  const bindings = [...scanned, ...manual.map(host => ({ host, name: '手动填写', manual: true }))]
+  if (new Set(bindings.map(row => row.host)).size !== bindings.length) throw new DirectConfigError('本机 IP 重复，请检查勾选和手填地址。')
+  if (bindings.length) settings.lanBindings = scanned
+  if (manual.length) settings.manualIps = manual.join(', ')
+  return bindings
+}
+
+// 数据目录、证书路径和管理域名由宿主决定。
 export function prepareEntries(base, input) {
-  if (!input || typeof input !== 'object' || Array.isArray(input) || Object.keys(input).some(key =>
-    !fields.includes(key) || typeof input[key] !== 'string' || input[key].length > 4096)) {
-    throw new DirectConfigError('入口配置包含无效字段。')
+  if (!input || typeof input !== 'object' || Array.isArray(input)) throw new DirectConfigError('入口配置格式无效。')
+  for (const [key, value] of Object.entries(input)) {
+    if (key === 'lanBindings' && Array.isArray(value)) continue
+    if (key === 'lanHttps' && typeof value === 'boolean') continue
+    if (!fields.includes(key) || typeof value !== 'string' || value.length > 4096) {
+      throw new DirectConfigError('入口配置包含无效字段。')
+    }
   }
   const settings = {}
   for (const key of fields) {
@@ -51,14 +72,30 @@ export function prepareEntries(base, input) {
     })
     config.relay = pagesOrigin ? { pagesOrigin: checkOrigin(pagesOrigin), nodes } : nodes[0]
   }
-  if (allowIps || lanOrigin) {
-    const ips = splitList(allowIps ?? '')
-    lanAccess(ips)
-    config.lan = { allowIps: ips }
+  const bindings = prepareBindings(input, settings)
+  // 旧版表单只保存来源名单，默认使用证书。读取时保留原配置和启动摘要。
+  const legacy = input.lanBindings === undefined && !bindings.length && allowIps
+  if (bindings.length || legacy) {
+    config.lan = {}
+    if (bindings.length) config.lan.bindings = bindings
+    if (allowIps) {
+      const ips = splitList(allowIps)
+      lanAccess(ips)
+      config.lan.allowIps = ips
+    }
     if (lanOrigin) config.lan.origin = checkOrigin(lanOrigin)
-    const dir = dirname(base.deviceFile)
-    config.tls ??= { certFile: join(dir, 'certs', 'web-chain.pem'), keyFile: join(dir, 'certs', 'web-key.pem') }
+    if (!base.tls && (legacy || input.lanHttps || lanOrigin)) {
+      const dir = dirname(base.deviceFile)
+      config.tls = { certFile: join(dir, 'certs', 'web-chain.pem'), keyFile: join(dir, 'certs', 'web-key.pem') }
+      settings.lanHttps = true
+    }
+  } else if (allowIps || lanOrigin || input.lanHttps) {
+    throw new DirectConfigError('请勾选或补填本机内网 IP，或清空内网高级设置。')
   }
-  if (!config.proxy && !config.relay && !config.lan) throw new DirectConfigError('请至少配置一种远程入口。')
+  if (!config.proxy && !config.relay && !config.lan) {
+    if (!input.lanBindings) throw new DirectConfigError('请至少配置一种远程入口。')
+    // 用户明确取消了全部地址，重新打开设置页时仍应保持空选。
+    settings.lanBindings = []
+  }
   return { settings, config }
 }

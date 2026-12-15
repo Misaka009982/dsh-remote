@@ -44,7 +44,8 @@ export function createRemote(base, getUpstream, createPeer, { openLocal, writabl
     devices = nextDevices
     startup = nextStartup
     saved = persist ? undefined : bindings
-    notice = persist ? '入口配置已保存，请核对后手动开启。' : warning
+    notice = warning
+    if (persist) notice = ready ? '入口配置已保存，请核对后手动开启。' : '已保存，远程入口保持关闭。'
   }
 
   try {
@@ -242,10 +243,17 @@ export function createRemote(base, getUpstream, createPeer, { openLocal, writabl
         return reply({ error: '未能保存入口，请检查数据目录权限、设备记录或其他运行实例。' }, 500)
       }
     }
-    let lan, lanError, invite, enrollment
-    if (config.lan && (!active || action === 'stop')) {
-      try { lan = lanOptions(config.lan) } catch (error) {
-        lanError = error.code ? '无法读取本机地址，请检查网卡或 lan.origin。' : error.message
+    let lan, lanError, localIps, invite, enrollment
+    if (!active || action === 'stop') {
+      if (editable) localIps = localInterfaces()
+      if (config.lan) {
+        try {
+          lan = lanOptions(config.lan, localIps, Boolean(config.tls))
+          // 旧表单只保存了来源限制，无法还原上次选择时由用户重新勾选。
+          if (!lan.fixed) lan.selected = startup?.selection ?? (fixed ? undefined : [])
+        } catch (error) {
+          lanError = error.code ? '无法读取本机地址，请检查网卡或 lan.origin。' : error.message
+        }
       }
     }
     switch (action) {
@@ -253,7 +261,7 @@ export function createRemote(base, getUpstream, createPeer, { openLocal, writabl
       case 'configure': break
       case 'start': {
         if (active) break
-        if (!configured) return reply({ error: '请先配置设备文件、远程入口和所需的 HTTPS 证书。' }, 400)
+        if (!configured) return reply({ error: '请先保存入口配置，使用 HTTPS 时需指定证书。' }, 400)
         if (missing.length) return reply({ error: `宿主缺少 ${missing.join('、')}` }, 409)
         if (lanError) return reply({ error: lanError }, 400)
         let selected
@@ -295,7 +303,7 @@ export function createRemote(base, getUpstream, createPeer, { openLocal, writabl
     return reply({ enabled: Boolean(active), configured, supported: !missing.length, missing, upstream: upstream.origin,
       restorePending: Boolean(saved && !active), stopFailed, starting: Boolean(starting), relayEntry: active?.relayEntry, proxy: active?.proxy,
       localOrigin: LOCAL_ADMIN_ORIGIN, localEnabled: Boolean(localActive), localNotice,
-      fixed, editable, settings, revision, hasDeviceFile: Boolean(base.deviceFile), hasTls: Boolean(base.tls),
+      fixed, editable, settings, revision, localIps, hasDeviceFile: Boolean(base.deviceFile), hasTls: Boolean(base.tls),
       storageError, lan, lanError, notice, bindings: active?.bindings ?? [], origins: active?.origins ?? [], nodes: active?.nodes ?? [],
       remaining: devices?.remaining ?? 0, invitationExpires: devices?.invitationExpires ?? 0, devices: devices?.list() ?? [], invite, enrollment })
   }

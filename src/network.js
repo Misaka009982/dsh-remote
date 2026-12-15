@@ -18,7 +18,9 @@ export function privateAddress(address) {
 }
 
 // 只使用系统实际分配的私有地址、组网共享地址和 IPv6 ULA，不根据网卡名称猜用途。
-export function localInterfaces(interfaces = os.networkInterfaces()) {
+export function localInterfaces(interfaces) {
+  // 部分容器不允许枚举网卡；此时仍可由系统验证手填 IP 能否绑定。
+  try { interfaces ??= os.networkInterfaces() } catch { return [] }
   const rows = new Map()
   for (const [name, records] of Object.entries(interfaces)) {
     for (const { address, internal } of records ?? []) {
@@ -30,7 +32,7 @@ export function localInterfaces(interfaces = os.networkInterfaces()) {
   return [...rows.values()]
 }
 
-// 宿主决定回源 IP、协议和实际端口，网卡选择只影响插件自己的 HTTPS 监听。
+// 宿主决定回源 IP、协议和实际端口，网卡选择只影响插件自己的监听。
 export function upstreamUrl(value, addresses) {
   const url = new URL(value)
   if (!['http:', 'https:'].includes(url.protocol) || url.port === '0' || url.username || url.password ||
@@ -41,12 +43,19 @@ export function upstreamUrl(value, addresses) {
   return url
 }
 
-export function lanOptions(lan, addresses = localInterfaces()) {
+export function lanOptions(lan, addresses = localInterfaces(), tls = false) {
   if (lan.host !== undefined && lan.hosts !== undefined) throw new Error('请只设置 lan.host 或 lan.hosts')
   const hosts = lan.host !== undefined ? [lan.host] : lan.hosts
-  const fixed = hosts !== undefined
-  if (fixed && (!Array.isArray(hosts) || !hosts.length || new Set(hosts).size !== hosts.length ||
+  const fixed = hosts !== undefined || lan.bindings !== undefined
+  if (hosts !== undefined && (!Array.isArray(hosts) || !hosts.length || new Set(hosts).size !== hosts.length ||
       hosts.some(host => !addresses.some(row => row.host === host)))) throw new Error('指定的局域网 IP 未分配给本机，请检查网卡和组网连接')
+  // 表单已确认的网卡不能随扫描结果变化。恢复时允许个别网卡暂时离线。
+  if (lan.bindings !== undefined) {
+    if (hosts !== undefined || !Array.isArray(lan.bindings) || !lan.bindings.length ||
+        lan.bindings.some(row => !privateAddress(row?.host) || !row.name || typeof row.name !== 'string') ||
+        new Set(lan.bindings.map(row => row.host)).size !== lan.bindings.length) throw new Error('本机 IP 配置无效')
+    addresses = lan.bindings
+  }
   const target = lan.origin === undefined ? undefined : new URL(lan.origin)
   if (target && (target.protocol !== 'https:' || target.origin !== lan.origin)) {
     throw new Error('lan.origin 需要完整的 HTTPS 源')
@@ -55,12 +64,13 @@ export function lanOptions(lan, addresses = localInterfaces()) {
   if (!Number.isInteger(port) || port < 1 || port > 65535 || (target && Number(target.port || 443) !== port)) {
     throw new Error('局域网端口无效或与 lan.origin 不一致')
   }
-  const choices = addresses.filter(row => !fixed || hosts.includes(row.host)).map(row => ({
-    ...row, port, origin: target?.origin ?? new URL(`https://${urlHost(row.host)}:${port}`).origin,
+  const protocol = tls ? 'https' : 'http'
+  const choices = addresses.filter(row => !hosts || hosts.includes(row.host)).map(row => ({
+    ...row, port, origin: target?.origin ?? new URL(`${protocol}://${urlHost(row.host)}:${port}`).origin,
   }))
   if (target && (isIPv4(target.hostname) || target.hostname.startsWith('['))) {
     const matched = choices.find(row => row.host === unbracket(target.hostname))
-    if (!matched || (fixed && hosts.length > 1)) throw new Error('lan.origin 的 IP 必须与唯一的绑定地址一致')
+    if (!matched || (fixed && choices.length > 1)) throw new Error('lan.origin 的 IP 必须与唯一的绑定地址一致')
     return { fixed: true, choices: [matched] }
   }
   return { fixed, choices }

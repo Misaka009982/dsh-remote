@@ -9,6 +9,7 @@ export function proxyAccess() {
 
 // 只看直连套接字的来源，不采用浏览器或上游填写的转发头。
 export function lanAccess(allowIps) {
+  if (allowIps === undefined) return req => privateAddress(req.socket.remoteAddress)
   if (!Array.isArray(allowIps) || !allowIps.length || allowIps.some(ip => !privateAddress(ip))) {
     throw new DirectConfigError('lan.allowIps 需要明确列出允许直连的客户端私网或组网 IP')
   }

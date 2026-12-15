@@ -3,7 +3,7 @@ import { createHmac, createPublicKey, randomBytes, randomInt, randomUUID, timing
 const secret = () => randomBytes(32).toString('base64url')
 export const cookieName = '__Host-dshRemote'
 export const directCookie = '__Host-dshRemoteDirect'
-const newGrant = origin => ({ cookie: secret(), bridge: secret(), sockets: new Set(), origin })
+const newGrant = (origin, site = new URL(origin)) => ({ cookie: secret(), bridge: secret(), sockets: new Set(), origin, site })
 
 export function readCookie(value = '', name = cookieName) {
   const entries = value.split(';').map(s => s.trim()).filter(s => s.startsWith(`${name}=`))
@@ -138,12 +138,12 @@ export class Devices {
   }
 
   // 每次请求都由入口先验证来源。直连 Cookie 只关联当前进程中的浏览器，不作为准入依据。
-  direct(origin, source, cookie) {
+  direct(origin, source, cookie, site) {
     if (!source) return
     let row = this.#direct.get(cookie)
     if (!row || row.origin !== origin || row.source !== source || row.peer.signal?.aborted) {
       if (this.#direct.size >= 256) return
-      const grant = newGrant(origin)
+      const grant = newGrant(origin, site)
       row = { origin, source, grants: new Map([[origin, grant]]) }
       this.#activate(row)
       this.#direct.set(grant.cookie, row)
@@ -157,10 +157,12 @@ export class Devices {
     const key = get('x-dsh-remote-peer')
     if (!key) return
     this.sweep()
-    const origin = `https://${get('host')}`
+    const host = get('host')
     for (const row of this.#direct.values()) {
-      if (row.grants.get(origin)?.bridge === key) return row.peer
+      const grant = row.grants.get(row.origin)
+      if (grant?.bridge === key && grant.site.host === host) return row.peer
     }
+    const origin = `https://${host}`
     for (const row of this.#entries.values()) {
       if (row.approved && row.peer && row.grants.get(origin)?.bridge === key) return row.peer
     }

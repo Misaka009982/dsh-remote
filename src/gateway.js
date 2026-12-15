@@ -5,7 +5,7 @@ import { hostIdentity } from './host-identity.js'
 import { uplinkPool } from './uplink.js'
 import { lanOptions, localInterfaces, loopback, selectBindings, unbracket, upstreamUrl } from './network.js'
 import { cookieName, directCookie, readCookie } from './devices.js'
-import { lanAccess, proxyAccess } from './direct.js'
+import { DirectConfigError, lanAccess, proxyAccess } from './direct.js'
 import { bindStreams, tlsFiles, hostPool } from './link.js'
 
 const relayPath = '/.well-known/dsh-remote'
@@ -84,10 +84,12 @@ function pair(req, res, devices, origin, entry, cookie) {
 
 // 本机隧道先校验浏览器来源，再转给原版 DSH 登录；远程入口不传递原版登录凭据。
 function forward(req, grant, upstream) {
-  const headers = grant ? { host: req.headers.host, 'x-dsh-remote-peer': grant.bridge } : { host: upstream.host }
+  const site = grant?.site ?? upstream
+  const headers = { host: site.host }
+  if (grant) headers['x-dsh-remote-peer'] = grant.bridge
   for (const key of ['origin', 'sec-fetch-site', 'sec-fetch-mode', 'content-type', 'content-length', 'accept', 'accept-encoding',
     'accept-language', 'range', 'if-range', 'if-none-match', 'if-modified-since', 'user-agent', 'cache-control']) {
-    if (req.headers[key] !== undefined) headers[key] = key === 'origin' && !grant ? upstream.origin : req.headers[key]
+    if (req.headers[key] !== undefined) headers[key] = key === 'origin' ? site.origin : req.headers[key]
   }
   if (!grant) {
     for (const key of ['cookie', 'authorization']) if (req.headers[key] !== undefined) headers[key] = req.headers[key]
@@ -108,6 +110,13 @@ function track(grant, socket) {
   if (grant.sockets.has(socket)) return
   grant.sockets.add(socket)
   socket.once('close', () => grant.sockets.delete(socket))
+}
+
+// HTTP 内网入口只用临时标识区分浏览器。反代即使以 HTTP 回源，浏览器一侧仍使用安全 Cookie。
+const directCookieName = origin => origin.startsWith('http:') ? 'dshRemoteLan' : directCookie
+function directSessionCookie(grant) {
+  const name = directCookieName(grant.origin)
+  return `${name}=${grant.cookie}; Path=/;${name === directCookie ? ' Secure;' : ''} HttpOnly; SameSite=Strict`
 }
 
 function nativeAccess(req) {
@@ -141,9 +150,11 @@ export function serverFor(origin, credentials, devices, upstream, { entry, direc
       res?.writeHead(403).end()
       return
     }
-    const cookie = readCookie(req.headers.cookie, directCookie)
+    const cookie = readCookie(req.headers.cookie, directCookieName(origin))
+    // 纯 IP 的 HTTP 入口按 DSH 实际站点回源，浏览器侧仍逐次核对原始 Host、Origin 和来源 IP。
+    const site = origin.startsWith('http:') ? upstream : undefined
     let grant
-    try { grant = devices.direct(origin, source, cookie) } catch { /* 宿主可能正处于卸载阶段 */ }
+    try { grant = devices.direct(origin, source, cookie, site) } catch { /* 宿主可能正处于卸载阶段 */ }
     if (!grant) {
       res?.writeHead(503).end()
       return
@@ -151,8 +162,6 @@ export function serverFor(origin, credentials, devices, upstream, { entry, direc
     if (res && grant.cookie !== cookie) res.setHeader('set-cookie', directSessionCookie(grant))
     return grant
   }
-  const directSessionCookie = grant => `${directCookie}=${grant.cookie}; Path=/; Secure; HttpOnly; SameSite=Strict`
-  // 明文 HTTP 只用作回环转发，局域网入口始终使用 HTTPS。
   const server = credentials === null
     ? http.createServer({ headersTimeout: 15_000 })
     : https.createServer({ ...credentials, handshakeTimeout: 10_000, headersTimeout: 15_000 })
@@ -186,10 +195,10 @@ export function serverFor(origin, credentials, devices, upstream, { entry, direc
       const headers = { ...incoming.headers }
       for (const name of ['connection', 'keep-alive', 'transfer-encoding', 'upgrade', 'alt-svc']) delete headers[name]
       if (!route.native) delete headers['set-cookie']
-      else if (headers.location) {
+      if (headers.location && (route.native || grant.site === upstream)) {
         try {
           const next = new URL(headers.location, upstream)
-          // 原版 DSH 的同站跳转保留在隧道地址上，不改写外部登录站点。
+          // 同站跳转留在当前入口，外部登录站点保持原地址。
           if (next.origin === upstream.origin) headers.location = `${route.origin}${next.pathname}${next.search}${next.hash}`
         } catch { /* 原样交给浏览器处理 */ }
       }
@@ -227,7 +236,7 @@ export function serverFor(origin, credentials, devices, upstream, { entry, direc
       }
       if (route.native) {
         for (const cookie of res.headers['set-cookie'] ?? []) lines.push(`Set-Cookie: ${cookie}`)
-      } else if (route.direct && grant.cookie !== readCookie(req.headers.cookie, directCookie)) {
+      } else if (route.direct && grant.cookie !== readCookie(req.headers.cookie, directCookieName(route.origin))) {
         lines.push(`Set-Cookie: ${directSessionCookie(grant)}`)
       }
       socket.write(lines.join('\r\n') + '\r\n\r\n')
@@ -266,8 +275,9 @@ export async function startLocalGateway(upstream) {
   return { ...gateway, upstream: target.origin }
 }
 
-export function requiresWebTls({ lan, relay }) {
-  return Boolean(lan || relay?.tlsTermination === 'plugin' || (relay?.client && relay.tlsTermination !== 'proxy'))
+export function requiresWebTls({ lan, relay, tls }) {
+  return Boolean((lan && (tls !== undefined || lan.origin !== undefined)) ||
+    relay?.tlsTermination === 'plugin' || (relay?.client && relay.tlsTermination !== 'proxy'))
 }
 
 export async function startGateway(config, upstream, devices, { requested, restoring = false, localGateway } = {}) {
@@ -275,7 +285,12 @@ export async function startGateway(config, upstream, devices, { requested, resto
   const { relay } = config
   const termination = relay?.tlsTermination ?? (relay?.client ? 'plugin' : 'proxy')
   if (termination !== 'proxy' && !(termination === 'plugin' && relay?.client)) throw new Error('无效的 relay.tlsTermination')
-  const credentials = requiresWebTls(config) ? tlsFiles(config.tls) : null
+  let credentials = null
+  if (requiresWebTls(config)) {
+    try { credentials = tlsFiles(config.tls) } catch {
+      throw new DirectConfigError('无法加载 HTTPS 证书或私钥，请检查证书路径、权限和文件内容。')
+    }
+  }
   const resources = new Set(), bindings = new Map(), pools = new Map(), nodes = []
   let closed = false, entry, proxy, lanVerifier, selected = []
   const close = () => {
@@ -286,14 +301,16 @@ export async function startGateway(config, upstream, devices, { requested, resto
     pools.clear()
   }
   const pendingBindings = () => selected.filter(row => !bindings.has(row))
-  const online = (binding, addresses) => addresses.some(row => row.host === binding.host && row.name === binding.name)
+  // 手填地址可能无法枚举，由系统在 listen 时核实。自动发现的网卡必须同时匹配名称和地址。
+  const online = (binding, addresses) => binding.manual === true ||
+    addresses.some(row => row.host === binding.host && row.name === binding.name)
 
   async function openDirect({ origin, host, port }, tls, direct) {
     if (host === unbracket(target.hostname) && port === Number(target.port || (target.protocol === 'https:' ? 443 : 80))) {
       throw Object.assign(new Error('入口与 DSH Web 地址重复'), { code: 'EADDRINUSE' })
     }
     if (origin === config.adminOrigin || origin === target.origin) throw new Error('入口与管理地址重复')
-    const gateway = serverFor(publicOrigin(origin), tls, devices, target, { direct })
+    const gateway = serverFor(origin, tls, devices, target, { direct })
     try { await listen(gateway.server, host, port) } catch (error) { gateway.close(); throw error }
     if (closed) { gateway.close(); return }
     resources.add(gateway)
@@ -307,13 +324,17 @@ export async function startGateway(config, upstream, devices, { requested, resto
       if (closed) return
       if (!online(binding, addresses)) {
         if (recovering) continue
-        throw new Error('网卡已变更，请重新选择')
+        throw new DirectConfigError(`未检测到网卡 ${binding.name} 上的 ${binding.host}，请重新选择本机 IP。`)
       }
       try {
         const gateway = await openDirect(binding, credentials, lanVerifier)
         if (!closed) bindings.set(binding, gateway)
       } catch (error) {
-        if (!recovering || !['EADDRINUSE', 'EADDRNOTAVAIL'].includes(error.code)) throw error
+        if (recovering && ['EADDRINUSE', 'EADDRNOTAVAIL'].includes(error.code)) continue
+        if (error.code === 'EADDRNOTAVAIL') {
+          throw new DirectConfigError(`无法绑定 ${binding.host}，请确认该 IP 属于 DSH 所在的主机或容器。`)
+        }
+        throw error
       }
     }
   }
@@ -322,7 +343,8 @@ export async function startGateway(config, upstream, devices, { requested, resto
     if (config.lan) {
       lanVerifier = lanAccess(config.lan.allowIps)
       if (restoring && !requested?.length) throw new Error('缺少上次选择的网卡')
-      const plan = lanOptions(config.lan, restoring ? requested : undefined)
+      if (config.lan.origin !== undefined) publicOrigin(config.lan.origin)
+      const plan = lanOptions(config.lan, restoring ? requested : undefined, Boolean(credentials))
       selected = selectBindings(plan, requested?.map(row => row.host), requested?.map(row => row.name))
       await openBindings(restoring)
     }
@@ -330,7 +352,7 @@ export async function startGateway(config, upstream, devices, { requested, resto
       const { origin, port = 3180, host = '127.0.0.1' } = config.proxy
       if (host !== '127.0.0.1' || !Number.isInteger(port) || port < 1 || port > 65535) throw new Error('无效的回环反代地址')
       if (selected.some(row => row.origin === origin)) throw new Error('入口地址重复')
-      proxy = { origin, host, port }
+      proxy = { origin: publicOrigin(origin), host, port }
       if (localGateway && port === Number(localAdmin.port)) {
         if (origin === config.adminOrigin || origin === target.origin) throw new Error('入口与管理地址重复')
         const remove = localGateway.addProxyOrigin(origin, devices)

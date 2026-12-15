@@ -6,7 +6,7 @@
 |---|---|---|---|
 | 本机或 SSH 隧道管理 | `http://127.0.0.1:3180` | 原版 DSH 登录 | 否 |
 | 云服务器已有公网地址 | `https://web.example.org` | 同机反代负责账号验证 | 否 |
-| 局域网、EasyTier、Tailscale | `https://10.144.0.5:3180` 等 | 插件逐次核对连接来源 IP | 否 |
+| 局域网、EasyTier、Tailscale | `http://10.144.0.5:3180` 等 | 插件核对实际内网来源，可限制客户端 IP | 否 |
 | 单台 Relay | `https://relay.example.org` | DSH 验证浏览器的设备签名 | 首次需要 |
 | 多台 Relay 选线 | `https://remote-entry.example.org` | DSH 验证浏览器的设备签名 | 首次需要 |
 
@@ -56,15 +56,16 @@
 
 1. 使用 Node.js 22.19 或更新版本。插件依赖 `ws` 和 `qrcode-generator`，客户端使用宿主的 React。可在项目目录用 `npm pack` 生成本地包，按 DSH Web 所在 profile 的本地插件安装流程加载。包内 `cordis.patch.yml` 注册 `dsh-remote`。
 2. 插件就绪后默认只监听 `127.0.0.1:3180`，供本机或 [SSH 隧道](#云端管理)登录原版 DSH。只用这条管理通道时无需配置远程入口。
-3. 在已登录的原版 DSH Web 打开「设置 → 远程访问」。填写需要的入口，其他留空。点击「保存入口配置」后，远程访问仍保持关闭。HTTPS 源只填协议、主机名和非默认端口，不带路径、尾斜杠或查询参数。
-4. 在 DSH `client-connection` 的 `config.trustedHosts` 保留已有配置，加入实际访问 DSH 的主机名或 IP，按需带端口。例如 `web.example.org`、`10.144.0.5:3180`、`100.101.12.9:3180`、`a.remote.example.org`。只做选线的 Pages 域名无需加入。表单不会修改此列表。
-5. 核对回源和远程入口。使用组网直连时，勾选要开放的本机 IP。点击「开启远程访问」后，**重启 DSH 会恢复这次开启的入口**。修改配置前请先关闭远程访问或取消自动恢复。关闭远程访问不影响本机管理入口。
+3. 在已登录的原版 DSH Web 打开「设置 → 远程访问」。首次配置会勾选当前检测到的全部内网 IP。取消不想开放的地址，按需填写其他入口。**只用反代或 Relay 时，请取消全部内网 IP。** 点击「保存入口配置」后远程访问仍保持关闭。
+4. 纯 IP 的 HTTP 直连按 DSH 实际站点回源。使用 HTTPS 直连、同机反代或 Relay 时，在 DSH `client-connection` 的 `config.trustedHosts` 保留已有配置，加入浏览器访问的主机名或 IP，按需带端口。只做选线的 Pages 域名无需加入。表单不会修改此列表。
+5. 核对回源和远程入口，点击「开启远程访问」。**重启 DSH 会恢复这次开启的入口**。修改配置前请先关闭远程访问或取消自动恢复。关闭远程访问不影响本机管理入口。
 
 | 表单项 | 填写方式 |
 |---|---|
 | 同机反代 | 填 Lucky 等反代对外提供的 HTTPS 源。先为整个站点配置账号验证。 |
 | Relay 节点、Pages 入口 | 填写 Relay 的 HTTPS 源，支持直接粘贴 `RELAY_ORIGINS` 的值。单台可留空 Pages 入口，多台需填 Pages 的 HTTPS 源。 |
-| 组网客户端 IP、组网域名 | 填允许访问的客户端 IP，多个用逗号分隔。组网域名可选。请在 `deviceFile` 所在目录准备 `certs/web-chain.pem` 和 `certs/web-key.pem`，或在宿主配置中指定 `tls`。 |
+| 本机内网 IP、补充本机 IP | 勾选 DSH 所在环境的网卡地址。漏扫时可手填具体内网 IP，多个用逗号分隔。纯 IP 默认使用 HTTP，无需证书。 |
+| 内网高级设置 | 可指定允许访问的客户端 IP，多个用逗号分隔。勾选「使用 HTTPS」或填写组网域名时，在 `deviceFile` 所在目录准备 `certs/web-chain.pem` 和 `certs/web-key.pem`，或在宿主配置中指定 `tls`。 |
 
 **数据目录** 默认使用当前 profile 下的 `dsh-remote/devices.json` 作为 `deviceFile`。宿主无法提供 profile 目录时，请在 `dsh-remote` 条目的 `config` 下指定本实例独占的 `deviceFile` 绝对路径。目录应可写且仅限本机服务账户访问。
 
@@ -105,28 +106,28 @@ ssh -N -L 127.0.0.1:3180:127.0.0.1:3180 user@server.example.org
 
 ## EasyTier、Tailscale 与局域网直连
 
+**开启前请核对网卡。** 默认情况下，能连到所选地址且来源为内网 IP 的设备都能免输 Token 使用完整 DSH Web。HTTP 流量未加密，请只在可信网络使用。共用局域网、容器网桥或 NAT 时，多台设备可能共用同一个来源 IP。
+
 ```text
-EasyTier  https://10.144.0.5:3180   ─┐
-                                     ├→ http://127.0.0.1:3080
-Tailscale https://100.101.12.9:3180 ─┘
+EasyTier  http://10.144.0.5:3180   ─┐
+                                    ├→ http://127.0.0.1:3080
+Tailscale http://100.101.12.9:3180 ─┘
 ```
 
 ```yaml
 - id: dsh-remote
   config:
     deviceFile: D:/DshRemoteData/devices.json
-    tls:
-      certFile: D:/certs/web-chain.pem
-      keyFile: D:/certs/web-key.pem
     lan:
       hosts: [10.144.0.5, 100.101.12.9]
       port: 3180
-      allowIps: [10.144.0.6, 100.101.12.10]
 ```
 
-- `lan.hosts` 填 **DSH 主机的网卡 IP**。省略后在设置里按网卡名和地址多选。多个候选默认不勾选，旧配置也可保留单个 `lan.host`。仅在选定的 IP 上分别监听，禁止通配地址。
-- `lan.allowIps` 填 **允许连接的客户端 IP**，例如手机在两个组网中的地址。必须逐个填写，不支持网段或通配符。支持私有 IPv4、`100.64.0.0/10` 内的具体地址和 IPv6 ULA。判断使用实际 TCP 来源，忽略转发头。请使用稳定的设备地址和可信网络，避免多人共用一个 NAT 来源。
-- 直连要求浏览器信任的 HTTPS 证书。直接访问 IP 时，证书应覆盖对应 IP。也可设置 `lan.origin: https://pc.example.org:3180`，让同一域名在不同网络解析到各自的组网 IP，证书需覆盖域名。若 `lan.origin` 使用 IP，只能绑定这个 IP。
+- `lan.hosts` 填 **DSH 主机的网卡 IP**。省略时可在设置页多选，单个地址也可用 `lan.host`。首次预选包括普通私网 IPv4、`100.64.0.0/10` 内的共享地址及 IPv6 ULA。回环、公网和通配地址不参与预选。保存后新增网卡不会自动勾选。
+- 若列表只有 `host0` 的 IPv6，可在「补充本机 IP」填写 `10.126.126.3`。手填地址由操作系统核实能否绑定，按 IP 恢复。若地址只属于宿主机且容器无法绑定，需调整容器网络或取消该地址。
+- `lan.allowIps` 可选。省略时允许上述内网来源。若只允许指定客户端，填写如 `allowIps: [10.144.0.6, 100.101.12.10]`。仅接受具体内网地址，忽略转发头，显式空列表、网段和通配符均无效。
+- 配有顶层 `tls` 时沿用 HTTPS，证书应覆盖所用 IP 或域名。可设置 `lan.origin: https://pc.example.org:3180`，让同一域名在不同网络解析到各自的组网 IP。若 `lan.origin` 使用 IP，只能绑定这个 IP。HTTPS 源不带路径、尾斜杠或查询参数。
+- 旧版表单的客户端限制和 HTTPS 设置会保留。未配置证书且只使用 IP 时，可在「内网高级设置」取消「使用 HTTPS」。旧记录缺少网卡明细时，请重新勾选并保存。
 - 手动开启时，任一所选地址端口冲突都会撤回本次开启。重启或网卡掉线时，插件保留在线入口，每 5 秒尝试恢复上次选定的网卡名和 IP。地址变化后请重新选择或更新配置。
 
 ## 单台 Relay 与多节点选线
@@ -150,7 +151,7 @@ Lucky 处理公网 HTTPS/WSS，回源到 `http://127.0.0.1:18731`。DSH 主机�
 | 本机文件 | 内容 |
 |---|---|
 | `deviceFile` | 已批准浏览器的公钥、编号、核对数字和入口源，首次批准后创建 |
-| `<deviceFile>.settings.json` | 设置页保存的远程入口、客户端 IP 和配置版本 |
+| `<deviceFile>.settings.json` | 设置页保存的入口、网卡名和 IP、手填地址、可选来源限制及配置版本 |
 | `<deviceFile>.state.json` | 开关状态、配置摘要及选定的组网 IP 和网卡名 |
 | `<deviceFile>.host.pem` | 新版 Relay 主机私钥，由 DSH 所在主机首次连接时生成 |
 

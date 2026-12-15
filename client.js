@@ -3,6 +3,7 @@ window.__ModuleLoader__.load({
   factory(require) {
     const { createElement: h, useState, useEffect, useRef } = require('react')
     const row = { display: 'flex', alignItems: 'center', flexWrap: 'wrap', gap: 10, paddingBlock: 8 }
+    const sameIp = (a, b) => a.host === b.host && a.name === b.name
     function RemoteSettings() {
       const [data, setData] = useState(null)
       const [error, setError] = useState('')
@@ -11,14 +12,29 @@ window.__ModuleLoader__.load({
       const [draft, setDraft] = useState(null)
       const [selected, setSelected] = useState(null)
       const run = useRef(0)
+      const fields = draft?.settings ?? data?.settings ?? {}
+      const localIps = data?.localIps ?? []
       const lan = !data?.enabled && data?.lan
       const choices = lan?.choices ?? []
-      const chosen = lan?.fixed ? choices : choices.filter(item =>
-        selected?.some(saved => saved.host === item.host && saved.name === item.name))
+      const chosen = lan?.fixed ? choices : choices.filter(item => selected?.some(saved => sameIp(saved, item)))
       const hosts = chosen.map(item => item.host)
+      const picked = fields.lanBindings ?? (data?.configured && !lan ? [] : selected ?? [])
+      const missingIps = picked.filter(item => !localIps.some(row => sameIp(row, item)))
+      const firstSelection = !data?.configured && picked.length > 0
+      const https = Boolean(data?.hasTls || fields.lanHttps || fields.lanOrigin?.trim())
+      function changeField(key, value) {
+        setDraft(previous => ({ revision: previous?.revision ?? data.revision,
+          settings: { ...(previous?.settings ?? data.settings), [key]: value } }))
+      }
       function toggle(item, checked) {
-        if (!checked) setSelected(chosen.filter(row => row.host !== item.host))
-        else setSelected([...chosen, item])
+        const list = data.editable ? picked : chosen
+        const next = checked ? [...list, item] : list.filter(row => !sameIp(row, item))
+        if (data.editable) changeField('lanBindings', next)
+        else setSelected(next)
+      }
+      function formSettings() {
+        if (!data.localIps) return fields
+        return { ...fields, lanBindings: picked.map(({ name, host }) => ({ name, host })) }
       }
       async function load(action = 'status', id) {
         const seq = ++run.current
@@ -29,8 +45,8 @@ window.__ModuleLoader__.load({
         try {
           const res = await fetch('/api/dsh-remote', { method: 'POST', headers: { 'content-type': 'application/json' },
             body: JSON.stringify({ action, id, hosts: action === 'start' && lan ? hosts : undefined,
-              revision: action === 'configure' ? draft.revision : action === 'start' ? data.revision : undefined,
-              settings: action === 'configure' ? draft.settings : undefined,
+              revision: action === 'configure' ? draft?.revision ?? data.revision : action === 'start' ? data.revision : undefined,
+              settings: action === 'configure' ? formSettings() : undefined,
               interfaces: action === 'start' && lan ? chosen.map(item => item.name) : undefined }), signal: AbortSignal.timeout(10_000) })
           if (res.status === 401 || res.status === 403) {
             if (seq === run.current) {
@@ -44,15 +60,17 @@ window.__ModuleLoader__.load({
           const result = await res.json()
           if (seq !== run.current) return
           if (!res.ok) throw new Error(result.error || '请求被拒绝')
-          if (action === 'configure') {
-            setDraft(null)
-            setSelected(null)
-          }
-          if (result.lan && !result.enabled && !result.lan.fixed) {
-            const available = result.lan.choices
-            // 仅首屏可预选唯一地址，刷新后不得改选新网卡。
-            setSelected(previous => previous === null ? (available.length === 1 ? available : []) :
-              previous.filter(saved => available.some(item => item.name === saved.name && item.host === saved.host)))
+          if (action === 'configure') setDraft(null)
+          // 只按首份列表预选，轮询不追加网卡。保存过的表单直接使用原选择。
+          if (result.enabled) setSelected(null)
+          else {
+            const available = result.lan?.choices ?? (result.configured ? [] : result.localIps ?? [])
+            setSelected(previous => {
+              const initial = action === 'configure' || previous === null
+              const selection = initial ? result.lan?.selected ?? available : previous
+              const kept = selection.filter(saved => available.some(item => sameIp(item, saved)))
+              return kept.length === selection.length ? selection : kept
+            })
           }
           setData(previous => {
             const invite = result.invite ?? previous?.invite
@@ -86,17 +104,23 @@ window.__ModuleLoader__.load({
         void load(action, id)
       }, style: { cursor: busy ? 'wait' : disabled ? 'not-allowed' : 'pointer', opacity: disabled ? 0.55 : 1,
         padding: '6px 12px', borderRadius: 8, border: '1px solid currentColor', color: 'inherit', background: 'transparent' } }, text)
-      const fields = draft?.settings ?? data?.settings ?? {}
       const stale = draft && draft.revision !== data?.revision
       const field = (label, key, placeholder, multiline = false) => h('label', { style: row }, label,
         h(multiline ? 'textarea' : 'input', { value: fields[key] ?? '', placeholder, maxLength: 4096,
           rows: multiline ? 2 : undefined, autoComplete: 'off', spellCheck: false,
           style: { flex: '1 1 19rem', minWidth: 0, maxWidth: '100%', font: 'inherit', padding: 6 },
-          onChange(event) {
-            const value = event.target.value
-            setDraft(previous => ({ revision: previous?.revision ?? data.revision,
-              settings: { ...(previous?.settings ?? data.settings), [key]: value } }))
-          } }))
+          onChange: event => changeField(key, event.target.value) }))
+      const ipOption = (item, offline = false) => {
+        const checked = data.editable ? picked.some(row => sameIp(row, item)) : hosts.includes(item.host)
+        const ipv6 = item.host.includes(':')
+        return h('label', { key: `${item.name}/${item.host}`, style: row },
+          h('input', { type: 'checkbox', checked, disabled: busy || (!data.editable && lan.fixed),
+            onChange: event => toggle(item, event.target.checked) }),
+          h('strong', null, item.name),
+          !data.editable || fields.lanOrigin?.trim() ? h('code', null, item.host) :
+            h('code', null, https ? 'https://' : 'http://', ipv6 ? '[' : '', item.host, ipv6 ? ']' : '', ':3180'),
+          !data.editable && h('span', null, item.origin), offline && h('small', null, '未检测到，请检查网卡或取消勾选'))
+      }
       const copyField = (label, value) => h('label', { style: row }, label,
         h('input', { readOnly: true, value, onFocus: event => event.target.select(), style: { minWidth: 0, flex: '1 1 18rem', fontFamily: 'monospace' } }))
       let hint
@@ -106,8 +130,10 @@ window.__ModuleLoader__.load({
       else if (stale) hint = '另一个页面已修改配置。请放弃本页修改并核对新配置。'
       else if (draft) hint = '有未保存的修改。请先保存或放弃修改。'
       else if (!data.hasDeviceFile) hint = '无法确定当前 profile 的数据目录。请在 dsh-remote 配置中指定 deviceFile 绝对路径。'
-      else if (!data.configured && data.fixed) hint = '请检查 cordis.patch.yml 中的入口配置，组网直连需要 HTTPS 证书。'
-      else if (!data.configured) hint = data.editable ? '只使用本机或 SSH 隧道无需额外设置。要开放远程访问，请先填写并保存入口。' : '当前 profile 不支持保存入口配置。'
+      else if (!data.configured && data.fixed) hint = '请检查 cordis.patch.yml 中的入口和 HTTPS 配置。'
+      else if (firstSelection) hint = '已预选内网地址。请核对后保存，再手动开启远程访问。'
+      else if (!data.configured) hint = data.editable ? '仅使用本机或 SSH 隧道可跳过配置。' : '当前 profile 不支持保存入口配置。'
+      else if (missingIps.length && !data.enabled && data.editable) hint = '上次选择的网卡已离线或变更，请核对本机 IP。'
       else if (data.lanError) hint = data.lanError
       else if (lan && !choices.length) hint = '没有可用的本机地址，请检查组网连接。'
       else if (lan && !hosts.length) hint = '请至少勾选一个要开放的本机 IP。'
@@ -125,25 +151,37 @@ window.__ModuleLoader__.load({
           data.fixed && h('p', null, '入口由 cordis.patch.yml 管理。修改文件后请重新加载插件。'),
           data.editable && !data.enabled && !data.restorePending && !data.stopFailed && h('fieldset', {
             disabled: busy || data.starting, style: { minWidth: 0, padding: 12, border: '1px solid currentColor', borderRadius: 8 } },
-            h('legend', null, '配置远程入口'),
-            h('p', null, '只填写要使用的方式，其他留空。保存后不会自动开放。请将实际访问地址加入 DSH 的 trustedHosts。'),
-            field('同机反代', 'proxyOrigin', 'https://web.example.org'),
-            h('small', null, '反代需验证整个站点的账号，包括 API 和 WebSocket。回源地址为 127.0.0.1:3180。'),
-            field('Relay 节点', 'relayOrigins', '可粘贴 RELAY_ORIGINS，支持逗号、换行或 JSON 数组', true),
-            field('Pages 入口', 'pagesOrigin', '多个节点时必填'),
-            field('组网客户端 IP', 'allowIps', '例如 10.144.0.6，多个 IP 用逗号分隔'),
-            field('组网域名（可选）', 'lanOrigin', 'https://pc.example.org:3180'),
-            h('small', null, data.hasTls ? '使用主机已配置的 HTTPS 证书。保存后选择本机 IP。' :
-              '组网直连需要在设备文件所在目录准备 certs/web-chain.pem 和 certs/web-key.pem。保存后选择本机 IP。'),
-            h('div', { style: row }, button(pending === 'configure' ? '正在保存…' : '保存入口配置', 'configure', undefined, !draft || stale),
+            h('legend', null, '本机内网 IP · 可多选'),
+            h('p', null, '开启后，能连到所选地址的内网设备默认可免输 Token 使用完整 DSH Web。只用反代或 Relay 时，请取消全部勾选。'),
+            ...localIps.map(item => ipOption(item)),
+            ...missingIps.map(item => ipOption(item, true)),
+            h('details', { open: !localIps.length || Boolean(fields.manualIps) },
+              h('summary', null, localIps.length ? '没找到目标 IP？手动补填' : '未检测到内网 IP，请手动填写'),
+              field('补充本机 IP', 'manualIps', '只填 IP，多个地址用逗号分隔'),
+              h('small', null, '需能在 DSH 所在环境绑定。容器可能无法使用宿主机的地址。')),
+            h('small', null, https ? '当前使用 HTTPS。' : 'HTTP 无需证书，流量未加密。请仅在可信网络中使用。'),
+            h('details', { open: Boolean(fields.allowIps || fields.lanOrigin || fields.lanHttps) },
+              h('summary', null, '内网高级设置'),
+              field('限制客户端 IP（可选）', 'allowIps', '留空允许内网来源，多个地址用逗号分隔'),
+              h('label', { style: row }, h('input', { type: 'checkbox', checked: https,
+                disabled: data.hasTls || Boolean(fields.lanOrigin?.trim()),
+                onChange: event => changeField('lanHttps', event.target.checked) }), '使用 HTTPS'),
+              field('组网域名（可选）', 'lanOrigin', 'https://pc.example.org:3180'),
+              https && h('small', null, data.hasTls ? '使用宿主配置的证书。' :
+                'HTTPS 需要设备文件目录下的 certs/web-chain.pem 和 certs/web-key.pem。纯 IP 可取消 HTTPS。')),
+            h('details', { open: Boolean(fields.proxyOrigin || fields.relayOrigins || fields.pagesOrigin) },
+              h('summary', null, '同机反代与 Relay（可选）'),
+              field('同机反代', 'proxyOrigin', 'https://web.example.org'),
+              h('small', null, '反代需验证整个站点的账号，包括 API 和 WebSocket。回源地址为 127.0.0.1:3180。'),
+              field('Relay 节点', 'relayOrigins', '可粘贴 RELAY_ORIGINS，支持逗号、换行或 JSON 数组', true),
+              field('Pages 入口', 'pagesOrigin', '多个节点时必填'),
+              h('small', null, '请将反代、Relay 和内网 HTTPS 入口的浏览器访问地址加入 DSH 的 trustedHosts。')),
+            h('div', { style: row }, button(pending === 'configure' ? '正在保存…' : '保存入口配置', 'configure', undefined, (!draft && !firstSelection) || Boolean(stale)),
               draft && button('放弃修改', 'discard'))),
           data.notice && !draft && data.notice !== error && h('p', { role: 'status' }, data.notice),
-          lan && h('fieldset', { style: { minWidth: 0, padding: 12, border: '1px solid currentColor', borderRadius: 8 } },
-            h('legend', null, lan.fixed ? '配置指定的 HTTPS 入口' : '选择要开放的 HTTPS 入口，可多选'),
-            ...choices.map(item => h('label', { key: item.host, style: row },
-              h('input', { type: 'checkbox', disabled: busy || lan.fixed, checked: hosts.includes(item.host),
-                onChange: event => toggle(item, event.target.checked) }),
-              h('strong', null, item.name), h('code', null, item.host), h('span', null, item.origin)))),
+          lan && !data.editable && h('fieldset', { style: { minWidth: 0, padding: 12, border: '1px solid currentColor', borderRadius: 8 } },
+            h('legend', null, lan.fixed ? '配置指定的内网入口' : '选择要开放的内网入口，可多选'),
+            ...choices.map(item => ipOption(item))),
           error && h('p', { role: 'alert' }, error),
           hint && h('p', { role: 'status' }, hint),
           h('div', { style: row }, data.enabled ? button('关闭远程访问', 'stop') :
