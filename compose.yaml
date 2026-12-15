@@ -1,0 +1,20 @@
+services:
+  relay:
+    build: .
+    image: "${RELAY_IMAGE:-dsh-remote-relay:local}"
+    pull_policy: never
+    restart: unless-stopped
+    read_only: true
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+    environment:
+      RELAY_HOST: 0.0.0.0
+      RELAY_PORT: ${RELAY_PORT:-18731}
+    ports:
+      - "127.0.0.1:${RELAY_PORT:-18731}:${RELAY_PORT:-18731}/tcp"
+    volumes:
+      - relay-data:/data
+
+volumes:
+  relay-data:

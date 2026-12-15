@@ -1,0 +1,13 @@
+DSH Remote
+
+DS Bot
+Copyright 2026 Fei2411 and the DS Bot contributors
+Apache License, Version 2.0 (see LICENSE).
+https://github.com/Fei-Craft/DS-Bot
+
+src/link.js、src/uplink.js 和 relay/ 从 DS-Bot v0.4.12 的 link/src/host.ts 与 link/server/gateway.ts
+提取重连退避、心跳和慢连接处理策略，改写为独立的 WebSocket 与兼容 TLS 通道，未使用手机 RPC 协议。
+
+远程设置、浏览器申请与本机核准流程参考 DeepSeek-Harness-Remote（MIT）。
+https://github.com/zxmqq1234/DeepSeek-Harness-Remote
+未分发该项目的源码或客户端资源。

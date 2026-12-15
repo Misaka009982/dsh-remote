@@ -1,0 +1,163 @@
+name: 构建 DSH Remote
+
+on:
+  workflow_dispatch:
+    inputs:
+      publish_ghcr:
+        description: 将 Relay 多架构镜像发布到 GitHub Container Registry
+        type: boolean
+        default: false
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: read
+
+jobs:
+  package:
+    name: 打包并检查插件和 Pages
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '24'
+          package-manager-cache: false
+
+      - name: 打包并检查插件入口
+        run: |
+          mkdir -p dist/verify
+          npm pack --ignore-scripts --pack-destination dist
+          tar -xzf dist/dsh-remote-*.tgz -C dist/verify
+          test -s dist/verify/package/cordis.patch.yml
+          npm install --prefix dist/verify/package --omit=dev --ignore-scripts --no-package-lock --no-audit --no-fund
+          node --check dist/verify/package/client.js
+          node --input-type=module -e '
+            import assert from "node:assert/strict"
+            import { apply, name } from "./dist/verify/package/plugin.js"
+            assert.equal(name, "dsh-remote")
+            assert.equal(typeof apply, "function")
+          '
+
+      - name: 检查 Relay 服务和登记工具语法
+        run: |
+          node --check relay/index.js
+          node --check relay/pair.js
+
+      - name: 检查并收集 Pages 发布文件
+        run: |
+          mkdir -p dist/pages
+          for file in index.html style.css main.js entry.js nodes.json _headers; do
+            test -s "pages/$file"
+            cp "pages/$file" dist/pages/
+          done
+          node --check dist/pages/main.js
+          node --input-type=module -e '
+            import { validateNodes } from "./dist/pages/entry.js"
+            import nodes from "./dist/pages/nodes.json" with { type: "json" }
+            validateNodes(nodes)
+          '
+
+      - uses: actions/upload-artifact@v6
+        with:
+          name: dsh-remote-plugin
+          path: dist/dsh-remote-*.tgz
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v6
+        with:
+          name: dsh-remote-pages
+          path: dist/pages/
+          if-no-files-found: error
+
+  relay:
+    name: 构建 Relay 镜像 · linux/${{ matrix.arch }}
+    needs: package
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [amd64, arm64]
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: docker/setup-qemu-action@v3
+        if: matrix.arch == 'arm64'
+        with:
+          platforms: arm64
+      - uses: docker/setup-buildx-action@v3
+
+      - name: 构建镜像并核对架构与 Compose 配置
+        run: |
+          for file in compose.yaml compose.host.yaml; do
+            docker compose -f "$file" config
+            test "$(docker compose -f "$file" config --images)" = 'dsh-remote-relay:local'
+            test "$(RELAY_IMAGE=ghcr.io/example/relay:ci docker compose -f "$file" config --images)" = 'ghcr.io/example/relay:ci'
+          done
+          docker buildx build --platform linux/${{ matrix.arch }} --tag dsh-remote-relay:local \
+            --label "org.opencontainers.image.source=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" \
+            --label "org.opencontainers.image.revision=$GITHUB_SHA" --load .
+          test "$(docker image inspect dsh-remote-relay:local --format '{{.Os}}/{{.Architecture}}')" = 'linux/${{ matrix.arch }}'
+          docker image save --output dsh-remote-relay-linux-${{ matrix.arch }}.tar dsh-remote-relay:local
+
+      - uses: actions/upload-artifact@v6
+        with:
+          name: dsh-remote-relay-linux-${{ matrix.arch }}
+          path: |
+            dsh-remote-relay-linux-${{ matrix.arch }}.tar
+            compose.yaml
+            compose.host.yaml
+          if-no-files-found: error
+
+  publish:
+    name: 发布 Relay 多架构镜像到 GHCR
+    needs: relay
+    if: (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')) || inputs.publish_ghcr
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/download-artifact@v6
+        with:
+          pattern: dsh-remote-relay-linux-*
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+
+      - name: 复用离线镜像并发布多架构清单
+        shell: bash
+        run: |
+          image="ghcr.io/${GITHUB_REPOSITORY,,}-relay"
+          tag="sha-$GITHUB_SHA"
+          tags=(--tag "$image:$tag")
+          if [[ "$GITHUB_EVENT_NAME" == push ]]; then
+            if [[ ! "$GITHUB_REF_NAME" =~ ^v[A-Za-z0-9_.-]{0,127}$ ]]; then
+              echo '::error::Git 标签不能用作 Docker 镜像标签，请检查字符和长度。'
+              exit 1
+            fi
+            tag="$GITHUB_REF_NAME"
+            tags+=(--tag "$image:$tag")
+            if [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+              tags+=(--tag "$image:latest")
+            fi
+          fi
+
+          sources=()
+          for arch in amd64 arm64; do
+            artifact="dsh-remote-relay-linux-$arch"
+            docker image load --input "$artifact/$artifact.tar"
+            test "$(docker image inspect dsh-remote-relay:local --format '{{.Os}}/{{.Architecture}}')" = "linux/$arch"
+            ref="$image:sha-$GITHUB_SHA-$arch"
+            docker image tag dsh-remote-relay:local "$ref"
+            docker image push "$ref"
+            sources+=("$ref")
+          done
+          docker buildx imagetools create "${tags[@]}" "${sources[@]}"
+          docker buildx imagetools inspect "$image:$tag"
+          echo "::notice title=Relay 镜像::docker pull $image:$tag"

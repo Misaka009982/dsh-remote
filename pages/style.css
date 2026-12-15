@@ -1,0 +1,6 @@
+html { color-scheme: light dark; font: 16px/1.6 system-ui, sans-serif; }
+body { margin: 0; min-height: 100svh; display: grid; place-items: center; }
+main { width: min(26rem, 85vw); overflow-wrap: anywhere; }
+h1 { font-size: 1.65rem; letter-spacing: -.04em; }
+p { min-height: 3.2em; }
+button { font: inherit; background: #16634f; color: white; border: 0; border-radius: .6rem; padding: .55rem 1.2rem; cursor: pointer; }

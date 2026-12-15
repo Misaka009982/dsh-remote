@@ -1,0 +1,8 @@
+{
+  "name": "dsh-remote-relay",
+  "private": true,
+  "type": "module",
+  "engines": { "node": ">=22.19" },
+  "dependencies": { "ws": "8.22.0" },
+  "scripts": { "start": "node index.js", "pair": "node pair.js" }
+}

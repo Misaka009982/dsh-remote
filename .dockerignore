@@ -1,0 +1,10 @@
+# 只发送单端口中继所需的程序文件。
+**
+!LICENSE
+!NOTICE
+!relay/
+relay/**
+!relay/package.json
+!relay/index.js
+!relay/protocol.js
+!relay/pair.js

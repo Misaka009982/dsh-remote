@@ -1,0 +1,36 @@
+# 本地测试和覆盖率报告
+test/
+tests/
+__tests__/
+*.test.*
+*.spec.*
+coverage/
+.nyc_output/
+
+# 本地依赖和构建产物
+node_modules/
+dist/
+build/
+*.tgz
+*.tar
+*.tar.gz
+*.zip
+*.log
+
+# 部署配置、证书和运行时登记数据
+.env
+.env.*
+.npmrc
+.dev.vars*
+.wrangler/
+*.pem
+*.key
+*.crt
+*.p12
+*.pfx
+data/
+relay.json
+host.json
+devices.json
+*.state.json
+*.tmp

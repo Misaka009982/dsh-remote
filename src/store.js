@@ -1,0 +1,69 @@
+import { mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
+import { dirname, isAbsolute } from 'node:path'
+import { createHash, randomUUID } from 'node:crypto'
+import { privateAddress } from './network.js'
+
+// 每个 DSH 实例使用独立文件。先完成写入再替换旧文件，读取出错时保留原件。
+function recordStore(file) {
+  if (!isAbsolute(file)) throw new Error('设备文件需要绝对路径')
+  let previous
+  function read() {
+    try { return readFileSync(file, 'utf8') } catch (error) {
+      if (error.code !== 'ENOENT') throw error
+    }
+  }
+  return {
+    load() {
+      previous = read()
+      return previous === undefined ? undefined : JSON.parse(previous)
+    },
+    save(record) {
+      const data = JSON.stringify(record)
+      mkdirSync(dirname(file), { recursive: true, mode: 0o700 })
+      if (read() !== previous) throw new Error('记录已被其他实例修改，请重新加载插件')
+      const temp = `${file}.${randomUUID()}.tmp`
+      try {
+        writeFileSync(temp, data, { mode: 0o600, flag: 'wx', flush: true })
+        renameSync(temp, file)
+        previous = data
+      } finally { rmSync(temp, { force: true }) }
+    },
+  }
+}
+
+export function deviceStore(file) {
+  const store = recordStore(file)
+  return {
+    load() {
+      const data = store.load()
+      if (data === undefined) return []
+      if (data?.version !== 1 || !Array.isArray(data.devices)) throw new Error('设备记录格式错误')
+      return data.devices
+    },
+    save(devices) { store.save({ version: 1, devices }) },
+  }
+}
+
+// 只记录明确开启过的入口。回源在下次启动时重新查询，配置变化后需要重新确认。
+export function startupStore(config) {
+  const store = recordStore(`${config.deviceFile}.state.json`)
+  const signature = createHash('sha256').update(JSON.stringify([
+    config.lan, config.proxy, config.relay, config.tls, config.adminOrigin,
+  ])).digest('hex')
+  return {
+    load() {
+      const data = store.load()
+      if (data === undefined || data?.enabled === false) return
+      if (data?.version !== 1 || data.enabled !== true || data.signature !== signature ||
+          !Array.isArray(data.bindings) || Boolean(data.bindings.length) !== Boolean(config.lan) ||
+          data.bindings.some(row => !privateAddress(row?.host) || typeof row.name !== 'string' || !row.name)) {
+        throw new Error('入口记录无效或配置已变更')
+      }
+      return data.bindings.map(({ host, name }) => ({ host, name }))
+    },
+    save(bindings) {
+      store.save(bindings ? { version: 1, enabled: true, signature, bindings: bindings.map(({ host, name }) => ({ host, name })) }
+        : { version: 1, enabled: false })
+    },
+  }
+}

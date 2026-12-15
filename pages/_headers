@@ -1,0 +1,5 @@
+/*
+  Cache-Control: no-store
+  Referrer-Policy: origin
+  Content-Security-Policy: default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self' https:; form-action https:; frame-ancestors 'none'; base-uri 'none'
+  X-Content-Type-Options: nosniff
