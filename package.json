@@ -1,6 +1,6 @@
 {
   "name": "dsh-remote",
-  "version": "1.0.1-test.1",
+  "version": "1.0.1-test.2",
   "description": "DSH 原版 Web 的 HTTPS 远程访问、浏览器配对与自建多节点中继",
   "keywords": ["dsh-plugin", "deepseek-harness"],
   "license": "Apache-2.0",
