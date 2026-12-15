@@ -49,15 +49,77 @@ jobs:
       - name: 检查并收集 Pages 发布文件
         run: |
           mkdir -p dist/pages
-          for file in index.html style.css main.js entry.js nodes.json _headers; do
+          for file in index.html style.css main.js entry.js _headers _worker.js _routes.json; do
             test -s "pages/$file"
             cp "pages/$file" dist/pages/
           done
           node --check dist/pages/main.js
           node --input-type=module -e '
+            import assert from "node:assert/strict"
+            import pages from "./dist/pages/_worker.js"
+            import routes from "./dist/pages/_routes.json" with { type: "json" }
             import { validateNodes } from "./dist/pages/entry.js"
-            import nodes from "./dist/pages/nodes.json" with { type: "json" }
-            validateNodes(nodes)
+            import { prepareEntries } from "./dist/verify/package/src/settings.js"
+            assert.deepEqual(routes, { version: 1, include: ["/nodes.json"], exclude: [] })
+            const pagesOrigin = "https://entry.example.org"
+            const request = new Request(pagesOrigin + "/nodes.json")
+            const nodes = ["https://a.remote.example.org", "https://b.remote.example.org"]
+            for (const relayOrigins of [nodes.join(","), nodes.join(", \r\n"), JSON.stringify([...nodes, nodes[0]])]) {
+              const response = await pages.fetch(request, { RELAY_ORIGINS: relayOrigins })
+              assert.equal(response.status, 200)
+              assert.deepEqual(validateNodes(await response.json()), nodes)
+              const { config } = prepareEntries({}, { pagesOrigin, relayOrigins })
+              assert.deepEqual(config.relay.nodes.map(node => node.origin), nodes)
+            }
+            const ASSETS = { fetch: () => Response.json(nodes) }
+            assert.equal((await pages.fetch(request, { RELAY_ORIGINS: "", ASSETS })).status, 503)
+            assert.deepEqual(await (await pages.fetch(request, { ASSETS })).json(), nodes)
+          '
+
+      - name: 检查保存入口后仍需手动开启
+        run: |
+          node --input-type=module -e '
+            import assert from "node:assert/strict"
+            import { mkdtempSync, rmSync } from "node:fs"
+            import { tmpdir } from "node:os"
+            import { join } from "node:path"
+            import { createRemote } from "./dist/verify/package/src/remote.js"
+            const dir = mkdtempSync(join(tmpdir(), "dsh-remote-build-"))
+            const base = { deviceFile: join(dir, "devices.json") }
+            const upstream = new URL("http://127.0.0.1:3080")
+            const settings = { proxyOrigin: "https://web.example.org" }
+            let remote, proxyStarts = 0
+            const openLocal = async () => ({ upstream: upstream.origin, close() {}, addProxyOrigin() {
+              proxyStarts++
+              return () => {}
+            } })
+            const create = () => createRemote(base, () => upstream, () => assert.fail("不应创建远程会话"), { openLocal })
+            const manage = body => remote.manage(body, upstream, [])
+            const status = async () => (await manage({ action: "status" })).json()
+            try {
+              remote = create()
+              await remote.restore([])
+              const initial = await status()
+              assert.equal(initial.localEnabled, true)
+              assert.equal(initial.configured, false)
+              const response = await manage({ action: "configure", revision: initial.revision, settings })
+              assert.equal(response.status, 200)
+              const saved = await response.json()
+              assert.equal(saved.configured, true)
+              assert.equal(saved.enabled, false)
+              assert.notEqual(saved.revision, initial.revision)
+              remote.stop()
+              remote = create()
+              await remote.restore([])
+              const reloaded = await status()
+              assert.deepEqual(reloaded.settings, settings)
+              assert.equal(reloaded.localEnabled, true)
+              assert.equal(reloaded.enabled, false)
+              assert.equal(proxyStarts, 0)
+            } finally {
+              remote?.stop()
+              rmSync(dir, { recursive: true, force: true })
+            }
           '
 
       - uses: actions/upload-artifact@v6

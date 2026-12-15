@@ -71,24 +71,31 @@ docker load --input dsh-remote-relay-linux-amd64.tar
 
 ## 2. 发布 Pages
 
-单台 Relay 直接作为入口时可跳过本节。使用 Pages 时，编辑 [pages/nodes.json](../pages/nodes.json)，填入 1～12 个浏览器可访问的 HTTPS 源，与插件的 `relay.nodes[].origin` 一致。
+单台 Relay 直接作为入口时可跳过本节。多节点部署只需在 Cloudflare Pages 项目中设置 `RELAY_ORIGINS`，无需编辑 ZIP 内的文件。
 
-```json
-[
-  "https://a.remote.example.org",
-  "https://b.remote.example.org"
-]
+1. 将新版 Release 的 Pages ZIP 部署到站点根目录。手动从源码上传时只选 `pages/` 下的 `index.html`、`style.css`、`main.js`、`entry.js`、`_headers`、`_worker.js` 和 `_routes.json`。无需本地构建、单独创建 Worker 项目或配置 KV。
+2. 在 Cloudflare 的 **Workers & Pages → 对应 Pages 项目 → 设置 → 变量和机密** 中，为生产环境添加文本变量 `RELAY_ORIGINS`。预览环境需要单独配置。填写 1～12 个浏览器可访问的 HTTPS 源，与插件的 `relay.nodes[].origin` 一致。可用逗号或换行分隔，也兼容 JSON 数组。
+3. 保存变量后重新部署，打开 `https://remote-entry.example.org/nodes.json`（替换成自己的域名），应返回去重后的节点数组。更新节点同样需要重新部署，上传包可以保持原样。
+
+例如，将 `RELAY_ORIGINS` 的值填为以下一行。
+
+```text
+https://a.remote.example.org,https://b.remote.example.org
 ```
 
-手动部署时，只将 `pages/` 中的 `index.html`、`style.css`、`main.js`、`entry.js`、`nodes.json` 和 `_headers` 上传到 Cloudflare Pages 的站点根目录。也可以直接使用 Actions 的 `dsh-remote-pages` 产物，解压后修改 `nodes.json` 再上传。节点地址会对访客公开，`nodes.json` 只填写浏览器使用的 HTTPS 源。设备记录、私钥和服务端配置应保存在站点目录之外。
+Pages 的 `_worker.js` 只处理 `/nodes.json`，其他资源由 Pages 静态托管。**节点地址会公开**，请只填浏览器访问地址，不要放入密钥、登记码或含凭据的链接。入口域名应与节点、直连和管理域名分开。请使用稳定的 `pages.dev` 地址或自己的独立域名，只允许受信任的人员发布入口代码。
 
-无需构建、Worker 或 KV。使用稳定的 `pages.dev` 地址或自己的独立域名，例如 `https://remote-entry.example.org`。只允许受信任的人员发布入口代码。入口域名与节点、直连和管理域名分开。
+旧的纯静态站点仍可自备 [nodes.json](../pages/nodes.json)，填写如 `["https://a.remote.example.org","https://b.remote.example.org"]` 的数组。新版 ZIP 不含此文件。只有未定义 `RELAY_ORIGINS` 时才尝试读取自备文件，变量为空、格式错误或指向入口自身时返回 `503`。旧版 ZIP 没有 `_worker.js`，使用环境变量前需更新 Pages 包。
 
 ## 3. 在 DSH 配置并登记主机
 
+新安装时，在「设置 → 远程访问」的「Relay 节点」中填写浏览器访问地址。使用 Pages 时，可直接粘贴 `RELAY_ORIGINS` 的值（逗号、换行或 JSON 数组），再在「Pages 入口」填写 Pages 站点的 HTTPS 源。保存后节点按首次出现的顺序去重，每行显示一个。点击「开启远程访问」后才会连接中继。数据目录与原版 DSH 的 `trustedHosts` 设置见[首次开启说明](../README.md#插件部署与首次开启)。
+
+下文提供固定 YAML 配置示例。若宿主已指定入口，页面使用文件中的配置。
+
 ### 单台 Relay
 
-按主机系统填写 `deviceFile` 的绝对路径。在 DSH `client-connection` 的 `config.trustedHosts` 中加入浏览器使用的 `relay.example.org`。若公网端口为 `8443`，则填写 `relay.example.org:8443`，并在 `origin` 中带上端口。
+自定义 `deviceFile` 时请填写主机上的绝对路径。在 DSH `client-connection` 的 `config.trustedHosts` 中加入浏览器使用的 `relay.example.org`。若公网端口为 `8443`，则填写 `relay.example.org:8443`，并在 `origin` 中带上端口。
 
 ```yaml
 - id: dsh-remote
@@ -120,7 +127,7 @@ docker load --input dsh-remote-relay-linux-amd64.tar
         - origin: https://b.remote.example.org
 ```
 
-`deviceFile` 按主机系统填写绝对路径。DSH `client-connection` 的 `config.trustedHosts` 加入 `a.remote.example.org`、`b.remote.example.org`。页面入口只做选线，无需加入该列表。
+DSH `client-connection` 的 `config.trustedHosts` 加入 `a.remote.example.org`、`b.remote.example.org`。页面入口只做选线，无需加入该列表。
 
 | 字段 | 节点 A 的用途 | 省略时 |
 |---|---|---|

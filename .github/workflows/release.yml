@@ -88,7 +88,7 @@ jobs:
               `- **插件**　下载 \`${plugin}\`，按[安装说明](${url}/blob/${tag}/README.md#插件部署与首次开启)加载。`,
               `- **单台 Relay**　可直接拉取镜像 \`docker pull ${image}\`，无需部署 Pages。`,
               '- **离线部署**　按服务器架构选择 amd64 或 arm64 的 ZIP，内含镜像和两份 Compose 配置。',
-              '- **多节点选线**　解压 Pages 的 ZIP，修改 nodes.json 后上传至 Cloudflare Pages。',
+              `- **多节点选线**　按 [Pages 部署说明](${url}/blob/${tag}/docs/relay.md#2-发布-pages) 上传 Pages 包并配置节点。`,
               '',
               `[中继部署与浏览器配对](${url}/blob/${tag}/docs/relay.md) · [构建记录](${run.html_url})`,
             ].join('\n')

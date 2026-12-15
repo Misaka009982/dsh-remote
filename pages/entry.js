@@ -1,4 +1,4 @@
-// 静态 Pages 和独立 Relay 入口共用选线与设备身份逻辑。
+// Pages 和独立 Relay 入口共用选线与设备身份逻辑。
 export function validateNodes(values) {
   if (!Array.isArray(values) || !values.length || values.length > 12) throw new Error('节点数量无效')
   for (const value of values) {
@@ -66,7 +66,7 @@ export async function startEntry(loadNodes) {
   }
 
   async function connect() {
-    let failure = '无法读取线路配置，请检查 nodes.json。'
+    let failure = '无法读取线路配置，请检查 Pages 的 RELAY_ORIGINS 或自备的 nodes.json。'
     try {
       const nodes = await loadNodes()
       failure = '无法使用浏览器设备身份，请检查站点存储和 HTTPS 环境。'
