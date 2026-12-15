@@ -10,10 +10,6 @@ on:
         description: 已成功的版本标签构建运行 ID
         required: true
         type: string
-  # 首次上线时补齐已有 v1.0.0 的附件，完成后移除此触发器。
-  push:
-    branches: [main]
-    paths: ['.github/workflows/release.yml']
 
 permissions:
   actions: read
@@ -22,15 +18,14 @@ permissions:
 jobs:
   release:
     if: >-
-      github.event_name == 'push' ||
       (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main') ||
       (github.event.workflow_run.event == 'push' && github.event.workflow_run.conclusion == 'success' &&
        startsWith(github.event.workflow_run.head_branch, 'v'))
     runs-on: ubuntu-latest
     env:
-      BUILD_RUN_ID: ${{ github.event.workflow_run.id || inputs.run_id || '49505667572' }}
+      BUILD_RUN_ID: ${{ github.event.workflow_run.id || inputs.run_id }}
     concurrency:
-      group: release-${{ github.event.workflow_run.id || inputs.run_id || '49505667572' }}
+      group: release-${{ github.event.workflow_run.id || inputs.run_id }}
       cancel-in-progress: false
     steps:
       - name: 核对版本和原始产物，上传并回读发布附件
