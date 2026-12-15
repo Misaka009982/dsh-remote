@@ -10,9 +10,11 @@ import { bindStreams, tlsFiles, hostPool } from './link.js'
 
 const relayPath = '/.well-known/dsh-remote'
 const mux = '/api/remote.mux'
+const localAdmin = new URL('http://127.0.0.1:3180')
+export const LOCAL_ADMIN_ORIGIN = localAdmin.origin
 const safeMethods = new Set(['GET', 'HEAD', 'POST'])
 
-export function allowedRequest(req, origin) {
+export function allowedRequest(req, origin, native = false) {
   const { url, headers, method } = req
   if (!safeMethods.has(method) || headers.host !== new URL(origin).host) return false
   if (headers.origin !== undefined && headers.origin !== origin) return false
@@ -22,7 +24,8 @@ export function allowedRequest(req, origin) {
   try {
     const target = new URL(url, origin)
     const path = decodeURIComponent(target.pathname)
-    return target.origin === origin && path !== '/connect' && !path.startsWith('/api/dsh-remote') && !target.searchParams.has('token')
+    return target.origin === origin && (native ||
+      (path !== '/connect' && !path.startsWith('/api/dsh-remote') && !target.searchParams.has('token')))
   } catch { return false }
 }
 
@@ -79,12 +82,15 @@ function pair(req, res, devices, origin, entry, cookie) {
   res.writeHead(403).end()
 }
 
-// 只向已核对的本机 WebServer 投递。连接固定使用同一个本机 IP，保留外部 Host 和 Origin。
+// 本机隧道先校验浏览器来源，再转给原版 DSH 登录；远程入口不传递原版登录凭据。
 function forward(req, grant, upstream) {
-  const headers = { host: req.headers.host, 'x-dsh-remote-peer': grant.bridge }
+  const headers = grant ? { host: req.headers.host, 'x-dsh-remote-peer': grant.bridge } : { host: upstream.host }
   for (const key of ['origin', 'sec-fetch-site', 'sec-fetch-mode', 'content-type', 'content-length', 'accept', 'accept-encoding',
     'accept-language', 'range', 'if-range', 'if-none-match', 'if-modified-since', 'user-agent', 'cache-control']) {
-    if (req.headers[key] !== undefined) headers[key] = req.headers[key]
+    if (req.headers[key] !== undefined) headers[key] = key === 'origin' && !grant ? upstream.origin : req.headers[key]
+  }
+  if (!grant) {
+    for (const key of ['cookie', 'authorization']) if (req.headers[key] !== undefined) headers[key] = req.headers[key]
   }
   if (req.headers.upgrade) {
     headers.connection = 'Upgrade'
@@ -104,11 +110,26 @@ function track(grant, socket) {
   socket.once('close', () => grant.sockets.delete(socket))
 }
 
-export function serverFor(origin, credentials, devices, upstream, { entry, direct }) {
-  if (direct ? typeof direct !== 'function' || entry !== undefined : !entry) throw new Error('需要指定唯一的入口验证方式')
+function nativeAccess(req) {
+  return req.socket?.remoteAddress === '127.0.0.1' && !Object.keys(req.headers).some(name =>
+    name === 'forwarded' || name.startsWith('x-forwarded-') || name === 'x-dsh-remote-peer')
+}
+
+export function serverFor(origin, credentials, devices, upstream, { entry, direct, native = false }) {
+  if (native ? (origin !== localAdmin.origin || credentials !== null || entry || direct)
+    : direct ? (typeof direct !== 'function' || entry !== undefined) : !entry) throw new Error('需要指定唯一的入口验证方式')
   const sockets = new Set()
+  const baseRoute = { origin, devices, direct, native }
+  let proxyRoute
+  const routeFor = req => native && req.headers.host !== localAdmin.host ? proxyRoute : baseRoute
+  function addProxyOrigin(value, store) {
+    if (proxyRoute) throw new Error('同机反代入口已启用')
+    const route = { origin: publicOrigin(value), devices: store, direct: proxyAccess() }
+    proxyRoute = route
+    return () => { if (proxyRoute === route) proxyRoute = undefined }
+  }
   // HTTP 和 WebSocket 每次都检查来源，直连不使用 Relay 的长期设备记录。
-  function authorize(req, res) {
+  function authorize(req, res, { origin, devices, direct }) {
     if (!direct) {
       const cookie = readCookie(req.headers.cookie)
       const grant = devices.authorized(cookie, origin)
@@ -131,35 +152,47 @@ export function serverFor(origin, credentials, devices, upstream, { entry, direc
     return grant
   }
   const directSessionCookie = grant => `${directCookie}=${grant.cookie}; Path=/; Secure; HttpOnly; SameSite=Strict`
-  // HTTP 入口只供反代链路从回环访问。局域网入口始终使用 HTTPS。
+  // 明文 HTTP 只用作回环转发，局域网入口始终使用 HTTPS。
   const server = credentials === null
     ? http.createServer({ headersTimeout: 15_000 })
     : https.createServer({ ...credentials, handshakeTimeout: 10_000, headersTimeout: 15_000 })
   server.on('request', (req, res) => {
-    if (direct && req.url.startsWith(relayPath)) return res.writeHead(403).end()
-    if (req.url === `${relayPath}/challenge` || req.url === `${relayPath}/enter`) {
-      return void admission(req, res, devices, entry, origin).catch(() => {
-        if (!res.headersSent) res.writeHead(503).end()
-        else res.destroy()
-      })
+    const route = routeFor(req)
+    if (!route || (route.native && !nativeAccess(req))) return res.writeHead(403).end()
+    if (req.url.startsWith(relayPath)) {
+      if (route.native || route.direct) return res.writeHead(403).end()
+      if (req.url === `${relayPath}/challenge` || req.url === `${relayPath}/enter`) {
+        return void admission(req, res, devices, entry, origin).catch(() => {
+          if (!res.headersSent) res.writeHead(503).end()
+          else res.destroy()
+        })
+      }
     }
     // 独立 Relay 通过外部邀请打开时，仅提供配对页。
-    if (!direct && entry === origin && req.method === 'GET' && req.url === '/' && req.headers.host === new URL(origin).host &&
+    if (entry === origin && req.method === 'GET' && req.url === '/' && req.headers.host === new URL(origin).host &&
         req.headers['sec-fetch-site'] === 'cross-site' && req.headers['sec-fetch-mode'] === 'navigate' && !req.headers.upgrade) {
       return pair(req, res, devices, origin, entry)
     }
-    if (!allowedRequest(req, origin) || req.headers.upgrade) return res.writeHead(403).end()
+    if (!allowedRequest(req, route.origin, route.native) || req.headers.upgrade) return res.writeHead(403).end()
     if (req.url === `${relayPath}/health` && req.method === 'GET') return res.writeHead(204, { 'cache-control': 'no-store' }).end()
-    const grant = authorize(req, res)
-    if (!grant) return
+    const grant = route.native ? undefined : authorize(req, res, route)
+    if (!route.native && !grant) return
     if (req.url.startsWith(relayPath)) return res.writeHead(303, { location: '/', 'cache-control': 'no-store' }).end()
-    track(grant, req.socket)
+    if (grant) track(grant, req.socket)
     const out = forward(req, grant, upstream)
     res.once('close', () => out.destroy())
     out.once('error', () => res.headersSent ? res.destroy() : res.writeHead(502).end())
     out.once('response', incoming => {
       const headers = { ...incoming.headers }
-      for (const name of ['set-cookie', 'connection', 'keep-alive', 'transfer-encoding', 'upgrade', 'alt-svc']) delete headers[name]
+      for (const name of ['connection', 'keep-alive', 'transfer-encoding', 'upgrade', 'alt-svc']) delete headers[name]
+      if (!route.native) delete headers['set-cookie']
+      else if (headers.location) {
+        try {
+          const next = new URL(headers.location, upstream)
+          // 原版 DSH 的同站跳转保留在隧道地址上，不改写外部登录站点。
+          if (next.origin === upstream.origin) headers.location = `${route.origin}${next.pathname}${next.search}${next.hash}`
+        } catch { /* 原样交给浏览器处理 */ }
+      }
       headers['cache-control'] = 'private, no-store'
       res.writeHead(incoming.statusCode, headers)
       incoming.once('error', () => res.destroy())
@@ -175,11 +208,12 @@ export function serverFor(origin, credentials, devices, upstream, { entry, direc
   })
   server.on('upgrade', (req, socket, head) => {
     socket.on('error', () => socket.destroy())
-    if (req.method !== 'GET' || req.headers.upgrade?.toLowerCase() !== 'websocket' ||
-        !allowedRequest(req, origin) || req.url.split('?')[0] !== mux) return socket.destroy()
-    const grant = authorize(req)
-    if (!grant) return socket.destroy()
-    track(grant, socket)
+    const route = routeFor(req)
+    if (!route || (route.native && !nativeAccess(req)) || req.method !== 'GET' || req.headers.upgrade?.toLowerCase() !== 'websocket' ||
+        !allowedRequest(req, route.origin, route.native) || req.url.split('?')[0] !== mux) return socket.destroy()
+    const grant = route.native ? undefined : authorize(req, undefined, route)
+    if (!route.native && !grant) return socket.destroy()
+    if (grant) track(grant, socket)
     const out = forward(req, grant, upstream)
     out.setTimeout(15_000, () => out.destroy())
     out.once('error', () => socket.destroy())
@@ -191,7 +225,9 @@ export function serverFor(origin, credentials, devices, upstream, { entry, direc
       for (const name of ['sec-websocket-accept', 'sec-websocket-protocol', 'sec-websocket-extensions']) {
         if (res.headers[name]) lines.push(`${name}: ${res.headers[name]}`)
       }
-      if (direct && grant.cookie !== readCookie(req.headers.cookie, directCookie)) {
+      if (route.native) {
+        for (const cookie of res.headers['set-cookie'] ?? []) lines.push(`Set-Cookie: ${cookie}`)
+      } else if (route.direct && grant.cookie !== readCookie(req.headers.cookie, directCookie)) {
         lines.push(`Set-Cookie: ${directSessionCookie(grant)}`)
       }
       socket.write(lines.join('\r\n') + '\r\n\r\n')
@@ -201,7 +237,8 @@ export function serverFor(origin, credentials, devices, upstream, { entry, direc
     })
     out.end()
   })
-  return { server, close() {
+  return { server, ...(native ? { addProxyOrigin } : {}), close() {
+    proxyRoute = undefined
     for (const s of sockets) s.destroy()
     server.close()
   } }
@@ -221,11 +258,19 @@ export function publicOrigin(value) {
   return value
 }
 
+export async function startLocalGateway(upstream) {
+  const target = upstreamUrl(upstream)
+  if (target.host === localAdmin.host) throw Object.assign(new Error('本机管理入口与 DSH Web 端口重复'), { code: 'EADDRINUSE' })
+  const gateway = serverFor(localAdmin.origin, null, undefined, target, { native: true })
+  try { await listen(gateway.server, localAdmin.hostname, Number(localAdmin.port)) } catch (error) { gateway.close(); throw error }
+  return { ...gateway, upstream: target.origin }
+}
+
 export function requiresWebTls({ lan, relay }) {
   return Boolean(lan || relay?.tlsTermination === 'plugin' || (relay?.client && relay.tlsTermination !== 'proxy'))
 }
 
-export async function startGateway(config, upstream, devices, { requested, restoring = false } = {}) {
+export async function startGateway(config, upstream, devices, { requested, restoring = false, localGateway } = {}) {
   const target = upstreamUrl(upstream)
   const { relay } = config
   const termination = relay?.tlsTermination ?? (relay?.client ? 'plugin' : 'proxy')
@@ -286,7 +331,11 @@ export async function startGateway(config, upstream, devices, { requested, resto
       if (host !== '127.0.0.1' || !Number.isInteger(port) || port < 1 || port > 65535) throw new Error('无效的回环反代地址')
       if (selected.some(row => row.origin === origin)) throw new Error('入口地址重复')
       proxy = { origin, host, port }
-      await openDirect(proxy, null, proxyAccess())
+      if (localGateway && port === Number(localAdmin.port)) {
+        if (origin === config.adminOrigin || origin === target.origin) throw new Error('入口与管理地址重复')
+        const remove = localGateway.addProxyOrigin(origin, devices)
+        resources.add({ close: remove })
+      } else await openDirect(proxy, null, proxyAccess())
     }
     if (relay) {
       const pages = relay.pagesOrigin ?? relay.workerOrigin

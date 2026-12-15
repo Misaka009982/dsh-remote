@@ -33,4 +33,5 @@ relay.json
 host.json
 devices.json
 *.state.json
+*.settings.json
 *.tmp

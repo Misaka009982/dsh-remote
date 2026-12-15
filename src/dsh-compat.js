@@ -1,6 +1,7 @@
 import { AsyncLocalStorage } from 'node:async_hooks'
 import { isIP } from 'node:net'
-import { publicOrigin } from './gateway.js'
+import { dirname, isAbsolute, join } from 'node:path'
+import { publicOrigin, startLocalGateway } from './gateway.js'
 import { loopback, unbracket, upstreamUrl } from './network.js'
 import { createRemote, reply } from './remote.js'
 
@@ -17,15 +18,29 @@ function managementSite({ adminOrigin, proxy, lan, relay }) {
   } catch { return }
 }
 
+// 旧版宿主可能只提供配置文件路径。无法确认 profile 时不要在多个实例间共享设备记录。
+function profileOptions(ctx, config) {
+  let dir, settings
+  try { dir = ctx.get?.('profileContext')?.dir } catch { /* 可选服务 */ }
+  try { settings = ctx.get?.('settings') } catch { /* 可选服务 */ }
+  const absolute = value => typeof value === 'string' && isAbsolute(value)
+  if (!absolute(dir) && absolute(settings?.documentPath)) dir = dirname(settings.documentPath)
+  if (config.deviceFile === undefined && absolute(dir)) {
+    config = { ...config, deviceFile: join(dir, 'dsh-remote', 'devices.json') }
+  }
+  return { config, writable: settings?.writable !== false }
+}
+
 // 按公开能力挂载，缺少接口时仍尽可能提供已认证的管理页。
 export function mount(ctx, config = {}) {
   if (typeof ctx.connection?.fetch?.register !== 'function' || typeof ctx.effect !== 'function') return
   const sockets = new AsyncLocalStorage()
   const admin = managementSite(config)
   const getUpstream = () => upstreamUrl(ctx.webServer.getOrigin())
-  const remote = createRemote(config, getUpstream, () => ctx.connection.createPeer({
+  const profile = profileOptions(ctx, config)
+  const remote = createRemote(profile.config, getUpstream, () => ctx.connection.createPeer({
     principal: { kind: 'owner' }, interactions: 'answer',
-  }))
+  }), { openLocal: startLocalGateway, writable: profile.writable })
   let supported = false, mounted = false, disposed = false
   function missing() {
     const names = []
@@ -107,7 +122,7 @@ export function mount(ctx, config = {}) {
       disposed = true
       clearInterval(timer)
       remote.stop()
-      await Promise.allSettled([typeof remove === 'function' && remove(), remote.starting])
+      await Promise.allSettled([typeof remove === 'function' && remove(), remote.starting, remote.localStarting])
     }
   }, 'dsh-remote: 入口恢复、管理与授权生命周期')
 }

@@ -4,7 +4,7 @@ import { createHash, randomUUID } from 'node:crypto'
 import { privateAddress } from './network.js'
 
 // 每个 DSH 实例使用独立文件。先完成写入再替换旧文件，读取出错时保留原件。
-function recordStore(file) {
+export function recordStore(file) {
   if (!isAbsolute(file)) throw new Error('设备文件需要绝对路径')
   let previous
   function read() {
@@ -45,10 +45,11 @@ export function deviceStore(file) {
 }
 
 // 只记录明确开启过的入口。回源在下次启动时重新查询，配置变化后需要重新确认。
-export function startupStore(config) {
+export function startupStore(config, revision) {
   const store = recordStore(`${config.deviceFile}.state.json`)
+  // 保留 YAML 的旧摘要。表单每次保存都需要重新确认开启，即使改回相同地址。
   const signature = createHash('sha256').update(JSON.stringify([
-    config.lan, config.proxy, config.relay, config.tls, config.adminOrigin,
+    config.lan, config.proxy, config.relay, config.tls, config.adminOrigin, ...(revision ? [revision] : []),
   ])).digest('hex')
   return {
     load() {
