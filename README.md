@@ -11,6 +11,10 @@
 
 **验证通过的浏览器拥有完整的 DSH Web `owner` 权限，包括会话、工具和插件操作。** 请限制反代允许的用户和组网来源。原版 DSH 的监听和登录方式保持不变。
 
+## 下载安装
+
+打开 [GitHub Releases](https://github.com/Misaka009982/dsh-remote/releases/latest) 下载 `dsh-remote-<版本>.tgz`。使用单台 Relay 可直接拉取对应版本的 [GHCR 镜像](docs/relay.md#从-ghcr-拉取镜像)，离线部署可下载对应架构的 ZIP。多节点选线还需下载 Pages 的 ZIP。
+
 ## GitHub Actions 构建
 
 将本项目作为 GitHub 仓库根目录，确保 [build.yml](.github/workflows/build.yml) 位于仓库的 `.github/workflows/`。工作流进入默认分支后，可在「Actions → 构建 DSH Remote → Run workflow」手动构建。推送 `v*` 标签也会触发构建。普通分支推送和 PR 不触发。
@@ -29,6 +33,12 @@
 | 推送 `v1.2.3` 形式的正式版标签 | 另更新 `latest`，指向最近发布的正式版 |
 
 推送的 `v*` 标签需符合 Docker 标签格式。只有发布任务申请 `packages: write`，使用 GitHub Actions 自动提供的 `GITHUB_TOKEN`。首次发布后可在仓库的 **Packages** 查看镜像。新建包默认私有，如需允许匿名拉取，可由包管理员在 **Package settings** 中将可见性改为 **Public**。
+
+### 发布到 GitHub Releases
+
+[发布工作流](.github/workflows/release.yml) 在 `v1.2.3` 或 `v1.2.3-rc.1` 形式的标签构建成功后运行。标签版本必须与插件 `package.json` 一致。工作流校验构建提交和原始产物摘要，将插件 `.tgz`、Pages ZIP 和两个架构的 Relay 离线 ZIP 附到对应版本，回读文件并核对 SHA-256。新版本在核验通过后公开，带预发布后缀的版本标记为预发布。
+
+若已有标签缺少附件，可在「Actions → 发布 DSH Remote → Run workflow」选择 `main`，填写原始标签构建的运行 ID。原产物需要仍在有效期内。补发会保留已有发布说明和同名附件，同名附件内容不一致时停止并报错。
 
 ### 下载构建产物
 

@@ -1,0 +1,128 @@
+name: 发布 DSH Remote
+
+on:
+  workflow_run:
+    workflows: ['构建 DSH Remote']
+    types: [completed]
+  workflow_dispatch:
+    inputs:
+      run_id:
+        description: 已成功的版本标签构建运行 ID
+        required: true
+        type: string
+  # 首次上线时补齐已有 v1.0.0 的附件，完成后移除此触发器。
+  push:
+    branches: [main]
+    paths: ['.github/workflows/release.yml']
+
+permissions:
+  actions: read
+  contents: write
+
+jobs:
+  release:
+    if: >-
+      github.event_name == 'push' ||
+      (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main') ||
+      (github.event.workflow_run.event == 'push' && github.event.workflow_run.conclusion == 'success' &&
+       startsWith(github.event.workflow_run.head_branch, 'v'))
+    runs-on: ubuntu-latest
+    env:
+      BUILD_RUN_ID: ${{ github.event.workflow_run.id || inputs.run_id || '49505667572' }}
+    concurrency:
+      group: release-${{ github.event.workflow_run.id || inputs.run_id || '49505667572' }}
+      cancel-in-progress: false
+    steps:
+      - name: 核对版本和原始产物，上传并回读发布附件
+        uses: actions/github-script@v8
+        with:
+          script: |
+            const assert = require('node:assert/strict')
+            const { createHash } = require('node:crypto')
+            const { execFileSync } = require('node:child_process')
+            const { writeFileSync } = require('node:fs')
+            const { join } = require('node:path')
+            const { actions, git, repos } = github.rest
+            const repo = context.repo
+            const run_id = Number(process.env.BUILD_RUN_ID)
+            assert(Number.isSafeInteger(run_id) && run_id > 0, '构建运行 ID 无效')
+            const { data: run } = await actions.getWorkflowRun({ ...repo, run_id })
+            const tag = run.head_branch
+            assert.equal(run.path, '.github/workflows/build.yml')
+            assert.equal(run.event, 'push')
+            assert.equal(run.conclusion, 'success')
+            assert.equal(run.head_repository.id, run.repository.id)
+            assert.match(tag, /^v\d+\.\d+\.\d+(?:-[a-zA-Z0-9_.-]+)?$/)
+            const { data: ref } = await git.getRef({ ...repo, ref: `tags/${tag}` })
+            const commit = ref.object.type === 'tag'
+              ? (await git.getTag({ ...repo, tag_sha: ref.object.sha })).data.object : ref.object
+            assert.equal(commit.type, 'commit')
+            assert.equal(commit.sha, run.head_sha, '标签与构建提交不一致')
+
+            // 保留原始 ZIP，仅取出插件安装包。发布任务不执行下载的代码。
+            const digest = data => 'sha256:' + createHash('sha256').update(data).digest('hex')
+            const { data: { artifacts } } = await actions.listWorkflowRunArtifacts({ ...repo, run_id })
+            const plugin = `dsh-remote-${tag.slice(1)}.tgz`
+            const files = []
+            for (const part of ['plugin', 'pages', 'relay-linux-amd64', 'relay-linux-arm64']) {
+              const name = `dsh-remote-${part}`
+              const matches = artifacts.filter(item => item.name === name && !item.expired)
+              assert.equal(matches.length, 1, `缺少或存在重复的构建产物 ${name}`)
+              const [item] = matches
+              const archive = await actions.downloadArtifact({ ...repo, artifact_id: item.id, archive_format: 'zip' })
+              const zip = Buffer.from(archive.data)
+              assert.equal(digest(zip), item.digest, `${name} 的 SHA-256 与构建记录不一致`)
+              if (part === 'plugin') {
+                const path = join(process.env.RUNNER_TEMP, 'plugin.zip')
+                writeFileSync(path, zip)
+                const data = execFileSync('unzip', ['-p', path, plugin], { maxBuffer: 16 * 1024 * 1024 })
+                const pkg = JSON.parse(execFileSync('tar', ['-xzOf', '-', 'package/package.json'], { input: data }))
+                assert.equal(pkg.name, 'dsh-remote')
+                assert.equal(`v${pkg.version}`, tag)
+                files.push({ name: plugin, data, type: 'application/gzip' })
+              } else {
+                files.push({ name: `${name}-${tag}.zip`, data: zip, type: 'application/zip' })
+              }
+            }
+
+            const url = run.repository.html_url
+            const image = `ghcr.io/${run.repository.full_name.toLowerCase()}-relay:${tag}`
+            const body = [
+              '使用浏览器访问原版 DSH Web，支持同机反代、局域网、EasyTier、Tailscale 和自建 Relay。',
+              '',
+              `- **插件**　下载 \`${plugin}\`，按[安装说明](${url}/blob/${tag}/README.md#插件部署与首次开启)加载。`,
+              `- **单台 Relay**　可直接拉取镜像 \`docker pull ${image}\`，无需部署 Pages。`,
+              '- **离线部署**　按服务器架构选择 amd64 或 arm64 的 ZIP，内含镜像和两份 Compose 配置。',
+              '- **多节点选线**　解压 Pages 的 ZIP，修改 nodes.json 后上传至 Cloudflare Pages。',
+              '',
+              `[中继部署与浏览器配对](${url}/blob/${tag}/docs/relay.md) · [构建记录](${run.html_url})`,
+            ].join('\n')
+            const prerelease = tag.includes('-')
+            let release
+            try {
+              release = (await repos.getReleaseByTag({ ...repo, tag })).data
+            } catch (error) {
+              if (error.status !== 404) throw error
+              release = (await repos.createRelease({ ...repo, tag_name: tag, target_commitish: commit.sha,
+                name: `DSH Remote ${tag}`, body, draft: true, prerelease })).data
+            }
+            const target = { ...repo, release_id: release.id }
+            // 已有同名文件只核验，不覆盖。中断后可使用原构建 ID 重试。
+            for (const { name, data, type } of files) {
+              let asset = release.assets.find(item => item.name === name)
+              if (!asset) {
+                asset = (await repos.uploadReleaseAsset({ ...target, name, data,
+                  headers: { 'content-type': type, 'content-length': data.length } })).data
+              }
+              assert.equal(asset.state, 'uploaded')
+              assert.equal(asset.size, data.length, `${name} 长度不一致`)
+              const result = await repos.getReleaseAsset({ ...repo, asset_id: asset.id,
+                headers: { accept: 'application/octet-stream' } })
+              assert.equal(digest(Buffer.from(result.data)), digest(data), `${name} 下载校验失败`)
+              core.info(`${name} ${digest(data)}`)
+            }
+            if (release.draft || !release.body?.trim()) {
+              await repos.updateRelease({ ...target, body: release.body?.trim() ? release.body : body,
+                ...(release.draft ? { draft: false, prerelease, make_latest: prerelease ? 'false' : 'legacy' } : {}) })
+            }
+            core.notice(`发布附件已核验 ${release.html_url}`)
