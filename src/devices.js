@@ -217,7 +217,7 @@ export class Devices {
 
   restrictEntries(accepts, retained) {
     for (const [cookie, row] of this.#direct) {
-      if (!row.entryIp || accepts(row.entryIp)) continue
+      if (!row.entryIp || accepts(row.entryIp, row.source)) continue
       this.#direct.delete(cookie)
       // 保存名单的响应发完后由网关关闭当前连接。
       if (retained) row.grants.get(row.origin)?.sockets.delete(retained)

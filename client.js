@@ -40,31 +40,44 @@ window.__ModuleLoader__.load({
       const stale = draft && draft.revision !== current?.revision
       function edit(changes) {
         setSaved('')
+        setError('')
         setDraft(previous => ({ revision: current.revision, ...previous, ...changes }))
       }
       function discard() { setDraft(null); setError(''); setSaved('') }
+      function applyResult(result) {
+        setData(previous => {
+          if (!previous || previous.scope !== result.scope) return previous
+          return group === 'lan' ? { ...result, relay: previous.relay } : { ...previous, relay: result.relay }
+        })
+        setDraft(null)
+      }
       async function send(action, values = {}) {
         if (sequence.current.pending || stale) return
+        const saveAndStart = group === 'lan' && action === 'saveAndStart'
+        const first = saveAndStart ? 'configure' : action
         sequence.current = { pending: true }
-        setPending(action)
+        setPending(first)
         setSaved('')
         setError('')
+        let configured = false
         try {
-          const result = await request({ action, group, revision: draft?.revision ?? current.revision, ...values })
-          setData(previous => {
-            if (!previous || previous.scope !== result.scope) return previous
-            return group === 'lan' ? { ...result, relay: previous.relay } : { ...previous, relay: result.relay }
-          })
-          setDraft(null)
+          const result = await request({ action: first, group, revision: draft?.revision ?? current.revision, ...values })
+          applyResult(result)
+          if (saveAndStart) {
+            // 两次请求共用一次操作锁，其他页面在中途修改配置时由服务端拒绝过期版本。
+            configured = true
+            setPending('start')
+            applyResult(await request({ action: 'start', group, revision: result.lan.revision }))
+          }
           if (action === 'entries') setSaved(values.confirmDisconnect ? '已保存，当前入口已关闭。' : '入口名单已生效。')
-        } catch (cause) { setError(cause.message) }
+        } catch (cause) { setError(configured ? `内网配置已保存，启动未完成。${cause.message}` : cause.message) }
         finally { sequence.current = { pending: false }; setPending('') }
       }
       const feedback = current && h('div', null,
         current.fixed && h('p', null, '本组配置由 cordis.patch.yml 管理。'),
         !current.editable && !current.fixed && !current.storageError && h('p', null, '当前配置只读。'),
         current.storageError && h('p', { role: 'alert' }, current.storageError),
-        current.notice && !draft && h('p', { role: 'status' }, current.notice),
+        current.notice && !draft && !pending && !error && h('p', { role: 'status' }, current.notice),
         stale && h('p', { role: 'alert' }, '本组设置已在其他页面变更，请放弃修改并核对新设置。'),
         error && h('p', { role: 'alert' }, error), saved && h('p', { role: 'status' }, saved),
         draft && button('放弃修改', discard, pending))
@@ -102,6 +115,44 @@ window.__ModuleLoader__.load({
         !configuring && button(group.pending === 'entries' ? '正在保存…' : '保存设置', save, !group.draft || stale || group.pending))
     }
 
+    const blockedNotice = '客户端来源名单未包含 127.0.0.1，EasyTier 通过此地址转发时仍会被拒绝。'
+    function listBlocksLoopback(allowIps) {
+      const sources = list(allowIps ?? '')
+      return sources.length > 0 && !sources.includes('127.0.0.1') && !sources.includes('::ffff:127.0.0.1')
+    }
+
+    function forwardingWarning(allowIps, blocked = listBlocksLoopback(allowIps)) {
+      const scope = allowIps?.trim() ? '仍按客户端来源名单限制直连，公网来源仍被拒绝。' : '公网来源也能访问获准入口的 DSH 登录页。'
+      if (blocked) return `关闭旧版来源限制后，${scope}${blockedNotice}`
+      return `本机转发支持 127.0.0.1 和 198.18.0.0/15。其他本机进程也能使用回环地址。${scope}`
+    }
+
+    function forwardingControls(group, fields, canConfigure, change) {
+      const { current, draft, pending, stale, send } = group
+      const policy = current.forwarding
+      const legacy = policy ? !policy.enabled : fields.legacySources
+      const blocked = policy?.blockedByList ?? listBlocksLoopback(fields.allowIps)
+      const canToggle = current.enabled && current.editable && !current.stopFailed && policy && (legacy || policy.canDisable)
+      function toggle() {
+        if (draft || !canToggle) return
+        const message = legacy ? `${forwardingWarning(fields.allowIps, blocked)}\n保留现有入口名单，立即关闭旧版来源限制？` :
+          '恢复旧版来源限制会断开回环转发、198.18.0.0/15 和公网来源的连接。本机管理和同机反代保持可用。确定停用本机转发？'
+        if (window.confirm(message)) void send('forwarding', { enabled: legacy })
+      }
+      return h('div', null,
+        h('div', { style: row },
+          legacy && '旧版来源限制会拦截 EasyTier 的本机转发。',
+          policy?.loopback && '本机转发已开启，允许回环来源 127.0.0.1。',
+          canToggle && button(pending === 'forwarding' ? '正在更新…' : legacy ? '允许 EasyTier 本机转发' : '停用本机转发',
+            toggle, draft || current.starting || pending),
+          canConfigure && legacy && button('允许 EasyTier 本机转发', () => change({ legacySources: false }), stale)),
+        canToggle && draft?.kind === 'entries' && !stale && h('small', { role: 'status' }, '请先保存或放弃入口名单修改，再切换本机转发。'),
+        blocked && h('p', { role: 'status' }, blockedNotice),
+        policy && !policy.canDisable && current.editable && h('small', null, '当前客户端名单含转发地址，停用本机转发前请先调整名单。'),
+        canConfigure && fields.allowIps?.trim() && fields.entryIps !== undefined &&
+          button('仅限制入口 IP', () => change({ allowIps: '', legacySources: false }), stale))
+    }
+
     function lanPanel(group, data) {
       const { current, send, edit, draft, pending, stale } = group
       const admin = data.scope === 'admin'
@@ -133,13 +184,19 @@ window.__ModuleLoader__.load({
         }
         edit({ kind: 'configure', fields: next })
       }
-      function configure() {
-        if (all && !current.wildcard && !window.confirm('将改为 HTTP 并监听全部 IPv4 接口，包括公网。请先核对允许的入口 IP，确定保存？')) return
-        if (all && current.entryIps && fields.entryIps === undefined && !window.confirm('确定允许全部入口 IP，包括公网？')) return
-        if (all && fields.legacySources === false && !window.confirm('将允许回环转发及 198.18.0.0/15 来源参与内网直连。确定继续？')) return
+      function configure(startAfterSave) {
+        const warnings = []
+        if (all && !current.wildcard) warnings.push('将改为 HTTP 并监听全部 IPv4 接口，包括公网。')
+        if (all && current.entryIps && fields.entryIps === undefined) warnings.push('将允许全部公网和内网入口 IP。')
+        const clearingSources = current.settings?.allowIps && !fields.allowIps?.trim()
+        if (clearingSources) warnings.push('将清空已保存的客户端来源名单。')
+        if (all && (clearingSources || fields.legacySources === false)) {
+          warnings.push(fields.legacySources ? '保留旧版来源限制，回环转发和公网来源仍被拒绝。' : forwardingWarning(fields.allowIps))
+        }
+        if (warnings.length && !window.confirm([...warnings, startAfterSave ? '确定保存并开启内网直连？' : '确定保存？'].join('\n'))) return
         const settings = all ? { ...fields } : { ...fields, lanBindings: selected }
         if (all && current.configured && fields.entryIps === undefined) settings.allEntries = true
-        void send('configure', { settings })
+        void send(startAfterSave ? 'saveAndStart' : 'configure', { settings })
       }
       function start() {
         const selection = choices && !choices.fixed ? { hosts: selected.map(item => item.host), interfaces: selected.map(item => item.name) } : {}
@@ -150,14 +207,17 @@ window.__ModuleLoader__.load({
       const proxyOn = current.proxy || current.proxyPending
       const canConfigure = admin && off && current.editable && !current.stopFailed
       const needSelection = choices && !choices.fixed && !selected.length
+      const saveAndStart = canConfigure && configuring && all
       return h('fieldset', { style: panel, disabled: Boolean(pending) },
         h('legend', null, '内网 IP 组网 · ', current.enabled ? '已开启' : current.restorePending ? '等待恢复' : '已关闭'),
+        configuring && off && !pending && h('p', { role: 'status' }, '修改尚未保存，内网直连仍处于关闭状态。'),
         current.currentIp && h('div', { style: row }, '当前入口 IP', h('code', null, current.currentIp)),
         current.wildcard && h('div', { style: row }, current.enabled ? '监听地址' : '配置地址', h('code', null, `0.0.0.0:${current.port}`)),
         ...((current.bindings ?? []).map(item => h('div', { key: item.host, style: row }, item.name, h('code', null, item.origin)))),
         all && h('p', null, '通配监听覆盖公网和内网。公网访问沿用 DSH 登录。允许的内网设备可免 Token 使用完整 DSH Web 并修改入口名单。HTTP 未加密。'),
-        all && entryEditor(group, fields, changes => edit({ kind: configuring ? 'configure' : 'entries', fields: { ...fields, ...changes } }), configuring),
-        admin && current.lanError && h('p', { role: 'alert' }, current.lanError),
+        all && admin && forwardingControls(group, fields, canConfigure, change),
+        all && entryEditor(group, fields, canConfigure ? change : changes => edit({ kind: 'entries', fields: { ...fields, ...changes } }), canConfigure),
+        admin && !configuring && current.lanError && h('p', { role: 'alert' }, current.lanError),
         canConfigure && h('details', { open: !current.configured || configuring },
           h('summary', null, '监听方式与内网高级设置'),
           option('全部 IPv4 接口（兼容 no-tun）', all, () => switchMode(true), 'listen-mode'),
@@ -169,23 +229,27 @@ window.__ModuleLoader__.load({
             option('使用 HTTPS', Boolean(current.hasTls || fields.lanHttps || fields.lanOrigin), lanHttps => change({ lanHttps })),
             textField('组网域名（可选）', fields.lanOrigin, lanOrigin => change({ lanOrigin }), 'https://pc.example.org:3180'),
             h('small', null, 'HTTPS 需要匹配的证书和私钥。纯 IP 的 HTTP 直连无需证书。')),
-          all && fields.legacySources !== undefined && option('保留旧版来源范围（排除回环转发与 198.18.0.0/15）', fields.legacySources,
-            legacySources => change({ legacySources })),
-          textField('允许访问的客户端来源 IP（可选）', fields.allowIps, allowIps => change({ allowIps }), '只填实际来源 IP，多个用逗号分隔'),
+          h('details', null,
+            h('summary', null, '客户端来源限制（可选）'),
+            h('p', null, '只在需要限定访问设备时填写手机或电脑的来源 IP。服务器地址填在上方的入口名单。'),
+            all && option('保留旧版来源范围（排除回环转发与 198.18.0.0/15）', Boolean(fields.legacySources),
+              legacySources => change({ legacySources })),
+            textField('允许访问的客户端来源 IP（可选）', fields.allowIps, allowIps => change({ allowIps }), '无需限制时留空，多个地址用逗号分隔')),
           textField('同机反代', fields.proxyOrigin, proxyOn ? undefined : proxyOrigin => change({ proxyOrigin }), 'https://web.example.org'),
-          h('p', null, '反代需验证网页、API 和 WebSocket。修改反代域名前请先关闭同机反代。'),
-          button(pending === 'configure' ? '正在保存…' : '保存内网配置', configure, !configuring || stale || pending)),
+          h('p', null, '反代需验证网页、API 和 WebSocket。修改反代域名前请先关闭同机反代。')),
         admin && off && !current.editable && choices && !choices.fixed && h('div', null, ...choices.choices.map(item => choose(item, false))),
         admin && needSelection && !all && off && h('p', null, '请至少勾选一个本机 IP。'),
         admin && h('div', { style: row },
-          !off ? button('关闭内网直连', () => send('stop'), draft) : current.configured && !current.stopFailed &&
+          canConfigure && configuring && button(pending === 'configure' ? '正在保存…' : '保存内网配置', () => configure(false), stale || pending),
+          saveAndStart && button('保存并开启内网直连', () => configure(true), !data.supported || current.starting || stale || pending),
+          !off ? button('关闭内网直连', () => send('stop'), draft) : !saveAndStart && current.configured && !current.stopFailed &&
             button(pending === 'start' ? '正在启动…' : '开启内网直连', start,
               !data.supported || pending || current.starting || current.lanError || needSelection || stale || (draft && draft.kind !== 'selection')),
           current.stopFailed && button('重新保存关闭状态', () => send(current.failedProxy ? 'stopProxy' : 'stop')),
           current.proxyOrigin && h('code', null, current.proxyOrigin),
           current.proxyOrigin && button(proxyOn ? '关闭同机反代' : '开启同机反代', () => send(proxyOn ? 'stopProxy' : 'startProxy'), draft || current.starting || !data.supported)),
         current.proxyNotice && h('p', { role: 'status' }, current.proxyNotice),
-        admin && !off && h('small', null, '更改监听方式、来源或反代配置前请先关闭内网直连。'),
+        admin && !off && h('small', null, '更改监听方式、客户端名单或反代配置前请先关闭内网直连。'),
         group.feedback)
     }
 

@@ -64,13 +64,33 @@ export function createRemote(base, getUpstream, createPeer, { openLocal, writabl
       localOrigin: LOCAL_ADMIN_ORIGIN, localEnabled: Boolean(local.active), localNotice: local.error,
       lan: { ...entryStatus(), ...groupStatus(lan, online, runtime.directTask, notice), configured: Boolean(lan.config.lan),
         localIps, entryOptions: entryInterfaces(), choices, selected: lan.selection, bindings, lanError, hasTls: Boolean(base.tls),
-        failedProxy: lan.stopFailed && lan.failedProxy,
+        forwarding: active?.wildcard?.forwarding, failedProxy: lan.stopFailed && lan.failedProxy,
         origins: active?.origins ?? [], proxy: reverse.active?.proxy, proxyOrigin: lan.config.proxy?.origin,
         proxyPending: lan.proxyEnabled && !reverse.active, proxyNotice: reverse.error },
       relay: { ...groupStatus(relay, Boolean(relayGateway), tunnel.task, tunnel.error), configured: Boolean(relay.config.relay),
         relayEntry: relayGateway?.relayEntry, fingerprint: relayGateway?.fingerprint, nodes: relayGateway?.nodes ?? [],
         remaining: devices?.remaining ?? 0, invitationExpires: devices?.invitationExpires ?? 0,
         devices: devices?.list() ?? [], invite } })
+  }
+
+  // 只替换已验证并写入成功的规则，保留监听器和同机反代。
+  function saveRules(changes, response) {
+    const next = prepareGroup(base, 'lan', { ...lan.settings, ...changes })
+    saveGroup(lan, next)
+    runtime.wildcard()?.update(next.config.lan, response)
+  }
+
+  function changeForwarding(body) {
+    const policy = runtime.wildcard()
+    if (!lan.editable || !lan.enabled || !policy) return failure('请在可编辑的通配监听运行时调整本机转发。')
+    if (typeof body.enabled !== 'boolean' || Object.keys(body).some(key => !['action', 'group', 'revision', 'enabled'].includes(key))) {
+      return failure('这里只能切换本机转发。', 400)
+    }
+    if (body.enabled === policy.forwarding.enabled) return
+    if (!body.enabled && !policy.forwarding.canDisable) {
+      return failure('现有客户端来源名单包含旧版规则不接受的地址，请先关闭内网直连并检查名单。')
+    }
+    saveRules({ legacySources: !body.enabled })
   }
 
   function changeEntries(body, currentIp, response) {
@@ -87,9 +107,7 @@ export function createRemote(base, getUpstream, createPeer, { openLocal, writabl
       if (currentIp && ips && !ips.includes(currentIp) && body.confirmDisconnect !== true) {
         return failure('保存后将断开当前入口，请确认保留的访问地址。')
       }
-      const next = prepareGroup(base, 'lan', { ...lan.settings, entryIps: ips })
-      saveGroup(lan, next)
-      runtime.wildcard()?.update(ips, response)
+      saveRules({ entryIps: ips }, response)
     } catch (error) {
       if (error instanceof DirectConfigError) return failure(error.message, 400)
       return failure('入口名单未能保存，请检查目录权限或其他实例的修改。', 500)
@@ -227,6 +245,7 @@ export function createRemote(base, getUpstream, createPeer, { openLocal, writabl
     try {
       if (action === 'configure') result = configure(state, body.settings)
       else if (action === 'entries' && state === lan) result = changeEntries(body)
+      else if (action === 'forwarding' && state === lan) result = changeForwarding(body)
       else if (stopping) result = await disable(state, proxy, upstream, missing)
       else if (action === 'start' || action === 'startProxy') {
         state.switching = proxy ? 'proxy' : group
@@ -244,6 +263,7 @@ export function createRemote(base, getUpstream, createPeer, { openLocal, writabl
       } else return failure('未知操作。', 400)
     } catch (error) {
       if (error instanceof DirectConfigError) return failure(error.message, 400)
+      if (action === 'forwarding') return failure('未能保存本机转发设置，请检查目录权限或其他实例的修改。', 500)
       if (action === 'revoke') {
         await disable(relay, false, upstream, missing)
         return failure(`删除未保存，Relay 已停止。修复设备文件后请重新删除。${relay.notice}`, 500)

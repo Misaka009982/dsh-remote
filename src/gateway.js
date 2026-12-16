@@ -143,7 +143,7 @@ async function lanSettings(req, res, route) {
   }
   let body
   try { body = JSON.parse(Buffer.concat(chunks).toString('utf8')) } catch { return res.writeHead(400).end() }
-  if (!route.accepts(route.ip) || req.socket.destroyed) return res.writeHead(403).end()
+  if (req.socket.destroyed || !route.accepts(route.ip, req.socket.remoteAddress)) return res.writeHead(403).end()
   const result = await route.manage(body, route.ip, res)
   res.writeHead(result.status, { 'content-type': 'application/json', 'cache-control': 'no-store' })
   res.end(await result.text())
@@ -280,7 +280,7 @@ export function serverFor(origin, credentials, devices, upstream, { entry, direc
     socket.once('close', () => out.destroy())
     out.once('response', incoming => { incoming.destroy(); socket.destroy() })
     out.once('upgrade', (res, remote, rest) => {
-      if (closed || socket.destroyed || res.statusCode !== 101 || (route.ip && !wildcard.accepts(route.ip))) {
+      if (closed || socket.destroyed || res.statusCode !== 101 || (route.ip && !wildcard.accepts(route.ip, socket.remoteAddress))) {
         remote.destroy(); socket.destroy(); return
       }
       const lines = ['HTTP/1.1 101 Switching Protocols', 'Connection: Upgrade', 'Upgrade: websocket']

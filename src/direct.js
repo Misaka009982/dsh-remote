@@ -7,19 +7,28 @@ export function proxyAccess() {
   return req => req.socket?.remoteAddress === '127.0.0.1' ? 'proxy' : undefined
 }
 
-// 只看直连套接字的来源，不采用浏览器或上游填写的转发头。
-export function lanAccess(allowIps, forwarded = false) {
+// 请求、已建立的连接和直连身份共用同一套真实来源判定。
+function sourceRule(allowIps, forwarded) {
   const normalize = forwarded ? lanAddress : privateAddress
-  const readSource = req => normalize(req.socket.remoteAddress?.replace(/^::ffff:/, ''))
+  const readSource = address => normalize(address?.replace(/^::ffff:/, ''))
   if (allowIps === undefined) return readSource
   if (!Array.isArray(allowIps) || !allowIps.length || allowIps.some(ip => !normalize(ip))) {
-    throw new DirectConfigError('lan.allowIps 需要明确列出允许直连的客户端私网或组网 IP')
+    if (!forwarded && Array.isArray(allowIps)) {
+      const local = allowIps.find(ip => !privateAddress(ip) && lanAddress(ip))
+      if (local) throw new DirectConfigError(`当前来源规则不接受 ${lanAddress(local)} 作为客户端来源 IP（lan.allowIps）。服务器地址只填在「允许访问的入口 IP」。使用 EasyTier no-tun 时，请在全部 IPv4 接口模式选择「允许 EasyTier 本机转发」。`)
+    }
+    throw new DirectConfigError('客户端来源 IP（lan.allowIps）只接受具体的客户端私网或组网地址。无需限制客户端时，表单留空，配置文件省略此项。')
   }
   const allowed = new Set(allowIps.map(normalize))
-  return req => {
-    const source = readSource(req)
+  return address => {
+    const source = readSource(address)
     if (source && allowed.has(source)) return source
   }
+}
+
+export function lanAccess(allowIps, forwarded = false) {
+  const source = sourceRule(allowIps, forwarded)
+  return req => source(req.socket.remoteAddress)
 }
 
 export function entryIps(value) {
@@ -44,18 +53,32 @@ export function lanTarget(req, port) {
   return { ip, origin: `http://${host}`, publicLogin: !lanAddress(ip) || !lanAddress(req.socket.remoteAddress) }
 }
 
-// 同一监听器承载多个站点。连接建立后固定其入口，按 IP 回收被移除的站点。
+function wildcardRules({ entryIps: targets, allowIps, legacySources }) {
+  const allowed = targets === undefined ? undefined : new Set(entryIps(targets))
+  const enabled = !legacySources
+  const source = sourceRule(allowIps, enabled)
+  const loopback = Boolean(source('127.0.0.1'))
+  // 旧规则下有效的名单只能包含私网地址，因此开启转发也不会自动放行回环。
+  const blockedByList = allowIps !== undefined && !loopback
+  const canDisable = allowIps === undefined || allowIps.every(privateAddress)
+  // 没有限定来源时，公网请求仍由原版 DSH 登录处理。
+  const restricted = !enabled || allowIps !== undefined
+  return {
+    forwarding: { enabled, loopback, blockedByList, canDisable },
+    accepts(ip, address) { return (!allowed || allowed.has(ip)) && (!restricted || Boolean(source(address))) },
+    direct(req) { return source(req.socket.remoteAddress) },
+  }
+}
+
+// 入口和来源可以在线更新，监听地址与站点在本次运行期间保持不变。
 export function wildcardRoute(lan, devices, manage) {
   const port = wildcardPort(lan)
-  const direct = lanAccess(lan.allowIps, !lan.legacySources)
   const sockets = new Map()
-  let allowed = lan.entryIps === undefined ? undefined : new Set(entryIps(lan.entryIps))
-  let closed = false
-  function accepts(ip) { return !closed && (!allowed || allowed.has(ip)) }
+  let rules = wildcardRules(lan)
+  function accepts(ip, address) { return rules?.accepts(ip, address) ?? false }
   function route(req) {
     const target = lanTarget(req, port)
-    if (!target || !accepts(target.ip) || (lan.origin && target.origin !== lan.origin)) return
-    if ((lan.allowIps !== undefined || lan.legacySources) && !direct(req)) return
+    if (!target || !accepts(target.ip, req.socket.remoteAddress) || (lan.origin && target.origin !== lan.origin)) return
     const previous = sockets.get(req.socket)
     if (previous && previous !== target.ip) return
     if (!previous) {
@@ -63,17 +86,24 @@ export function wildcardRoute(lan, devices, manage) {
       req.socket.once('close', () => sockets.delete(req.socket))
     }
     if (target.publicLogin) return { ...target, native: true }
-    return { ...target, devices, direct, manage, accepts }
+    return { ...target, devices, direct: rules.direct, manage, accepts }
   }
-  function update(values, response) {
-    allowed = values === undefined ? undefined : new Set(values)
+  function prune(response) {
     const retained = response?.socket
     for (const [socket, ip] of sockets) {
-      if (accepts(ip)) continue
+      if (accepts(ip, socket.remoteAddress)) continue
       if (socket === retained) response.once('finish', () => socket.end())
       else socket.destroy()
     }
     devices.restrictEntries(accepts, retained)
   }
-  return { port, route, update, accepts, close() { closed = true; update([]) } }
+  return { port, route, accepts,
+    get forwarding() { return rules?.forwarding },
+    update(config, response) {
+      if (!rules) return
+      rules = wildcardRules(config)
+      prune(response)
+    },
+    close() { rules = undefined; prune() },
+  }
 }
