@@ -58,12 +58,14 @@ export class Devices {
     return code
   }
 
-  challenge(entry, origin) {
+  challenge(entry, origin, client, signer) {
     this.sweep()
-    if (this.#challenges.size >= 1024) return
+    if (!signer || typeof client !== 'string' || !/^[\w-]{43}$/.test(client) || this.#challenges.size >= 1024) return
     const nonce = secret()
-    this.#challenges.set(nonce, { entry, origin, until: this.now() + 60_000 })
-    return nonce
+    const until = this.now() + 60_000
+    const proof = signer.prove(entry, origin, client, nonce, until)
+    this.#challenges.set(nonce, { entry, origin, client, until, fingerprint: signer.fingerprint })
+    return proof
   }
 
   // 每份证明仅可用于签发挑战的入口和线路。长期记录只包含公开信息。
@@ -72,7 +74,8 @@ export class Devices {
     const challenge = this.#challenges.get(nonce)
     if (!challenge || challenge.entry !== entry || challenge.origin !== origin) return
     this.#challenges.delete(nonce)
-    const input = Buffer.from(['dsh-remote-v1', entry, origin, nonce].join('\n'))
+    const context = [entry, origin, challenge.client, nonce, challenge.until, challenge.fingerprint]
+    const input = Buffer.from(JSON.stringify(['dsh-remote-device-v3', ...context]))
     try {
       if (!verify('sha256', input, { key: publicKey(key), dsaEncoding: 'ieee-p1363' }, Buffer.from(signature, 'base64'))) return
     } catch { return }
@@ -81,7 +84,7 @@ export class Devices {
     if (!device) {
       if (!this.accepting || this.#invitation.entry !== entry || typeof pairProof !== 'string') return
       const expected = createHmac('sha256', this.#invitation.code)
-        .update(['dsh-remote-pair-v1', entry, origin, nonce, key].join('\n')).digest()
+        .update(JSON.stringify(['dsh-remote-pair-v3', ...context, key])).digest()
       const actual = Buffer.from(pairProof, 'base64')
       if (actual.length !== expected.length || !timingSafeEqual(actual, expected)) return
       this.#invitation = undefined
@@ -138,13 +141,13 @@ export class Devices {
   }
 
   // 每次请求都由入口先验证来源。直连 Cookie 只关联当前进程中的浏览器，不作为准入依据。
-  direct(origin, source, cookie, site) {
+  direct(origin, source, cookie, site, entryIp) {
     if (!source) return
     let row = this.#direct.get(cookie)
     if (!row || row.origin !== origin || row.source !== source || row.peer.signal?.aborted) {
       if (this.#direct.size >= 256) return
       const grant = newGrant(origin, site)
-      row = { origin, source, grants: new Map([[origin, grant]]) }
+      row = { origin, source, entryIp, grants: new Map([[origin, grant]]) }
       this.#activate(row)
       this.#direct.set(grant.cookie, row)
     }
@@ -197,7 +200,10 @@ export class Devices {
     row.grants.clear()
     const peer = row.peer
     delete row.peer
-    if (peer) void Promise.resolve(peer.dispose()).catch(() => {})
+    if (peer) {
+      // 单个宿主连接清理出错时继续释放其余入口，名单此时已持久化。
+      try { void Promise.resolve(peer.dispose()).catch(() => {}) } catch { /* 宿主已卸载 */ }
+    }
   }
 
   revoke(id) {
@@ -207,6 +213,16 @@ export class Devices {
     this.#entries.delete(id)
     this.#disconnect(row)
     return true
+  }
+
+  restrictEntries(accepts, retained) {
+    for (const [cookie, row] of this.#direct) {
+      if (!row.entryIp || accepts(row.entryIp)) continue
+      this.#direct.delete(cookie)
+      // 保存名单的响应发完后由网关关闭当前连接。
+      if (retained) row.grants.get(row.origin)?.sockets.delete(retained)
+      this.#disconnect(row)
+    }
   }
 
   // 组网入口下线不影响其他地址和 Relay 设备。

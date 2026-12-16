@@ -1,4 +1,4 @@
-import { mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { dirname, isAbsolute } from 'node:path'
 import { createHash, randomUUID } from 'node:crypto'
 import { privateAddress } from './network.js'
@@ -29,6 +29,40 @@ export function recordStore(file) {
       } finally { rmSync(temp, { force: true }) }
     },
   }
+}
+
+export function groupStore(deviceFile, group) {
+  const store = recordStore(`${deviceFile}.${group}.settings.json`)
+  function signature(config, record) {
+    const { lan, proxy, relay, tls, adminOrigin } = config
+    return createHash('sha256').update(JSON.stringify([group, lan, proxy, relay, lan || relay?.client ? tls : null,
+      adminOrigin, record.settings, record.enabled, record.proxyEnabled, record.selection])).digest('hex')
+  }
+  return {
+    load() {
+      const record = store.load()
+      if (record === undefined) return
+      if (record?.version !== 2 || typeof record.revision !== 'string' || !record.revision || !record.settings ||
+          typeof record.enabled !== 'boolean' || typeof record.proxyEnabled !== 'boolean' || !Array.isArray(record.selection) ||
+          record.selection.some(row => !privateAddress(row?.host) || typeof row.name !== 'string' || !row.name)) {
+        throw new Error('功能组记录格式无效')
+      }
+      return record
+    },
+    matches(config, record) { return record.signature === signature(config, record) },
+    save(config, { settings, enabled, proxyEnabled, selection }) {
+      const record = { version: 2, revision: randomUUID(), settings, enabled, proxyEnabled, selection }
+      record.signature = signature(config, record)
+      store.save(record)
+      return record
+    },
+  }
+}
+
+// 缺少某一组的记录不能视为初次安装，尤其不能恢复到更宽的监听范围。
+export function hasProfileData(deviceFile) {
+  return ['', '.host.pem', '.settings.json', '.state.json', '.lan.settings.json', '.relay.settings.json']
+    .some(suffix => statSync(deviceFile + suffix, { throwIfNoEntry: false }) !== undefined)
 }
 
 export function deviceStore(file) {

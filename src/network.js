@@ -17,20 +17,54 @@ export function privateAddress(address) {
   }
 }
 
-// 只使用系统实际分配的私有地址、组网共享地址和 IPv6 ULA，不根据网卡名称猜用途。
-export function localInterfaces(interfaces) {
-  // 部分容器不允许枚举网卡；此时仍可由系统验证手填 IP 能否绑定。
+// 转发地址只用于 LAN，不能放宽宿主回源的本机地址校验。
+export function lanAddress(value) {
+  if (typeof value !== 'string') return
+  const ip = value.startsWith('::ffff:') ? value.slice(7) : value
+  if (isIPv4(ip) && (ip === '127.0.0.1' || /^198\.(18|19)\./.test(ip))) return ip
+  return privateAddress(ip)
+}
+
+export function entryAddress(ip) {
+  if (typeof ip !== 'string' || !isIPv4(ip)) return
+  const first = Number(ip.split('.')[0])
+  if (first > 0 && first < 224 && (first !== 127 || ip === '127.0.0.1')) return ip
+}
+
+export function wildcardLan(lan) {
+  return Boolean(lan && (lan.mode === 'all' || lan.host === '0.0.0.0' ||
+    (lan.mode === undefined && lan.host === undefined && lan.hosts === undefined && lan.bindings === undefined &&
+      (lan.entryIps !== undefined || lan.origin?.startsWith('http:')))))
+}
+
+export function wildcardPort(lan) {
+  if ((lan.host !== undefined && lan.host !== '0.0.0.0') || lan.hosts !== undefined || lan.bindings !== undefined ||
+      (lan.mode !== undefined && lan.mode !== 'all')) throw new Error('全部 IPv4 接口不能与指定网卡同时配置')
+  const target = lan.origin === undefined ? undefined : new URL(lan.origin)
+  const port = lan.port ?? (target ? Number(target.port || 80) : 3180)
+  if (!Number.isInteger(port) || port < 1 || port > 65535 || (target && (target.origin !== lan.origin ||
+      target.protocol !== 'http:' || !entryAddress(target.hostname) ||
+      loopback(target.hostname) || Number(target.port || 80) !== port))) throw new Error('请核对内网 HTTP 地址和端口')
+  return port
+}
+
+function interfacesFor(normalize, interfaces, includeLoopback = false) {
+  // 容器可能不允许枚举网卡，虚拟入口仍可手填。
   try { interfaces ??= os.networkInterfaces() } catch { return [] }
   const rows = new Map()
   for (const [name, records] of Object.entries(interfaces)) {
     for (const { address, internal } of records ?? []) {
-      if (internal) continue
-      const host = privateAddress(address)
+      if (internal && !includeLoopback) continue
+      const host = normalize(address)
       if (host && !rows.has(host)) rows.set(host, { name, host })
     }
   }
   return [...rows.values()]
 }
+
+// 区分可绑定的内网网卡和通配监听覆盖的 IPv4 入口，避免放宽回源检查。
+export const localInterfaces = interfaces => interfacesFor(privateAddress, interfaces)
+export const entryInterfaces = interfaces => interfacesFor(entryAddress, interfaces, true)
 
 // 宿主决定回源 IP、协议和实际端口，网卡选择只影响插件自己的监听。
 export function upstreamUrl(value, addresses) {

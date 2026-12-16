@@ -12,8 +12,3 @@ services:
     environment:
       RELAY_HOST: 127.0.0.1
       RELAY_PORT: ${RELAY_PORT:-18731}
-    volumes:
-      - relay-data:/data
-
-volumes:
-  relay-data:

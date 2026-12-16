@@ -42,10 +42,12 @@ jobs:
             assert.equal(typeof apply, "function")
           '
 
-      - name: 检查 Relay 服务和登记工具语法
+      - name: 检查 Relay 传输模块与插件打包范围
         run: |
           node --check relay/index.js
-          node --check relay/pair.js
+          node --check relay/protocol.js
+          test ! -e dist/verify/package/docs/plans
+          test ! -e dist/verify/package/relay/pair.js
 
       - name: 检查并收集 Pages 发布文件
         run: |
@@ -77,7 +79,7 @@ jobs:
             assert.deepEqual(await (await pages.fetch(request, { ASSETS })).json(), nodes)
           '
 
-      - name: 检查保存入口后仍需手动开启
+      - name: 检查默认内网监听、反代与 Relay 独立保存
         run: |
           node --input-type=module -e '
             import assert from "node:assert/strict"
@@ -88,12 +90,16 @@ jobs:
             const dir = mkdtempSync(join(tmpdir(), "dsh-remote-build-"))
             const base = { deviceFile: join(dir, "devices.json") }
             const upstream = new URL("http://127.0.0.1:3080")
-            const settings = { proxyOrigin: "https://web.example.org" }
+            const settings = { relayOrigins: "https://relay.example.org" }
             let remote, proxyStarts = 0
-            const openLocal = async () => ({ upstream: upstream.origin, close() {}, addProxyOrigin() {
-              proxyStarts++
-              return () => {}
-            } })
+            const listeners = []
+            const openLocal = async (url, policy) => {
+              listeners.push(policy ? "0.0.0.0" : "127.0.0.1")
+              return { upstream: url.origin, close() {}, addProxyOrigin() {
+                proxyStarts++
+                return () => {}
+              } }
+            }
             const create = () => createRemote(base, () => upstream, () => assert.fail("不应创建远程会话"), { openLocal })
             const manage = body => remote.manage(body, upstream, [])
             const status = async () => (await manage({ action: "status" })).json()
@@ -102,21 +108,38 @@ jobs:
               await remote.restore([])
               const initial = await status()
               assert.equal(initial.localEnabled, true)
-              assert.equal(initial.configured, false)
-              const response = await manage({ action: "configure", revision: initial.revision, settings })
+              assert.equal(initial.lan.enabled, true)
+              assert.equal(initial.relay.enabled, false)
+              assert.equal(initial.lan.port, 3180)
+              const response = await manage({ group: "relay", action: "configure", revision: initial.relay.revision, settings })
               assert.equal(response.status, 200)
               const saved = await response.json()
-              assert.equal(saved.configured, true)
-              assert.equal(saved.enabled, false)
-              assert.notEqual(saved.revision, initial.revision)
+              assert.equal(saved.relay.configured, true)
+              assert.equal(saved.relay.enabled, false)
+              assert.equal(saved.lan.revision, initial.lan.revision)
+              assert.notEqual(saved.relay.revision, initial.relay.revision)
               remote.stop()
               remote = create()
               await remote.restore([])
               const reloaded = await status()
-              assert.deepEqual(reloaded.settings, settings)
+              assert.deepEqual(reloaded.relay.settings, settings)
               assert.equal(reloaded.localEnabled, true)
-              assert.equal(reloaded.enabled, false)
+              assert.equal(reloaded.lan.enabled, true)
+              assert.equal(reloaded.relay.enabled, false)
+              const stopped = await manage({ group: "lan", action: "stop", revision: reloaded.lan.revision })
+              assert.equal(stopped.status, 200)
+              const proxy = await manage({ group: "lan", action: "configure", revision: (await stopped.json()).lan.revision,
+                settings: { proxyOrigin: "https://web.example.org" } })
+              assert.equal(proxy.status, 200)
               assert.equal(proxyStarts, 0)
+              const active = await manage({ group: "lan", action: "startProxy", revision: (await proxy.json()).lan.revision })
+              assert.equal(active.status, 200)
+              remote.stop()
+              remote = create()
+              await remote.restore([])
+              assert.equal((await status()).lan.enabled, false)
+              assert.equal(proxyStarts, 2)
+              assert.deepEqual(listeners, ["0.0.0.0", "0.0.0.0", "127.0.0.1", "127.0.0.1"])
             } finally {
               remote?.stop()
               rmSync(dir, { recursive: true, force: true })

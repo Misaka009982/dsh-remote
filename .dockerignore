@@ -7,4 +7,3 @@ relay/**
 !relay/package.json
 !relay/index.js
 !relay/protocol.js
-!relay/pair.js

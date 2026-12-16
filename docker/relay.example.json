@@ -1,5 +1,4 @@
 {
   "mode": "relay",
-  "listen": { "host": "127.0.0.1", "port": 18731 },
-  "dataDir": "./data"
+  "listen": { "host": "127.0.0.1", "port": 18731 }
 }

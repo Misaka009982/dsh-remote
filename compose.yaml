@@ -13,8 +13,3 @@ services:
       RELAY_PORT: ${RELAY_PORT:-18731}
     ports:
       - "127.0.0.1:${RELAY_PORT:-18731}:${RELAY_PORT:-18731}/tcp"
-    volumes:
-      - relay-data:/data
-
-volumes:
-  relay-data:

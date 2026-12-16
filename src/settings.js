@@ -1,8 +1,8 @@
 import { dirname, join } from 'node:path'
-import { DirectConfigError, lanAccess } from './direct.js'
+import { DirectConfigError, entryIps, lanAccess } from './direct.js'
 import { validateNodes } from './entry.js'
 import { publicOrigin } from './gateway.js'
-import { privateAddress } from './network.js'
+import { privateAddress, wildcardPort } from './network.js'
 import { uplinkAddress } from './uplink.js'
 
 const fields = ['proxyOrigin', 'relayOrigins', 'pagesOrigin', 'allowIps', 'lanOrigin', 'manualIps']
@@ -98,4 +98,60 @@ export function prepareEntries(base, input) {
     settings.lanBindings = []
   }
   return { settings, config }
+}
+
+const relayFields = ['relayOrigins', 'pagesOrigin']
+const lanFields = ['mode', 'entryIps', 'legacySources', 'lanBindings', 'manualIps', 'allowIps', 'lanOrigin', 'lanHttps', 'proxyOrigin']
+
+export function groupFields(group, settings) {
+  const keys = group === 'lan' ? lanFields : relayFields
+  return Object.fromEntries(Object.entries(settings).filter(([key]) => keys.includes(key)))
+}
+
+// 每组只加载自己的宿主配置。旧版联合表单仍用 prepareEntries 原样还原摘要。
+export function prepareGroup(base, group, input) {
+  const { deviceFile, adminOrigin, tls } = base
+  const config = { deviceFile, adminOrigin, tls }
+  const fixed = group === 'lan' ? Boolean(base.lan || base.proxy) : Boolean(base.relay)
+  if (fixed) {
+    if (group === 'lan') Object.assign(config, { lan: base.lan, proxy: base.proxy })
+    else config.relay = base.relay
+    return { config, settings: {}, fixed }
+  }
+  if (!input || typeof input !== 'object' || Array.isArray(input) || Object.keys(groupFields(group, input)).length !== Object.keys(input).length) {
+    throw new DirectConfigError('请只提交当前功能组的配置。')
+  }
+  if (!Object.keys(input).length) return { config, settings: {}, fixed }
+  if (group === 'relay') return { ...prepareEntries(config, input), fixed }
+  const { mode, entryIps: targets, ...fields } = input
+  if (mode !== 'all') {
+    if (targets !== undefined || (mode !== undefined && mode !== 'selected')) throw new DirectConfigError('请核对监听方式。')
+    const prepared = prepareEntries(config, fields)
+    if (mode === 'selected') prepared.settings.mode = mode
+    return { ...prepared, fixed }
+  }
+  if (fields.lanHttps || fields.manualIps || fields.lanBindings?.length) throw new DirectConfigError('通配监听与指定网卡或 HTTPS 不能同时启用。')
+  const { allowIps, lanOrigin, proxyOrigin, legacySources } = fields
+  const settings = { mode }
+  const lan = { mode }
+  if (legacySources !== undefined && typeof legacySources !== 'boolean') throw new DirectConfigError('来源范围格式错误。')
+  if (legacySources) settings.legacySources = lan.legacySources = true
+  for (const text of [allowIps, lanOrigin, proxyOrigin]) {
+    if (text !== undefined && (typeof text !== 'string' || text.length > 4096)) throw new DirectConfigError('入口配置格式无效。')
+  }
+  if (allowIps?.trim()) {
+    lan.allowIps = splitList(allowIps.trim())
+    lanAccess(lan.allowIps, !legacySources)
+    settings.allowIps = lan.allowIps.join(', ')
+  }
+  if (targets !== undefined) settings.entryIps = lan.entryIps = entryIps(targets)
+  if (lanOrigin?.trim()) settings.lanOrigin = lan.origin = lanOrigin.trim()
+  try { wildcardPort(lan) } catch { throw new DirectConfigError('通配监听请使用内网或公网 IPv4 的 HTTP 地址。') }
+  if (proxyOrigin?.trim()) {
+    const prepared = prepareEntries(config, { proxyOrigin })
+    config.proxy = prepared.config.proxy
+    settings.proxyOrigin = config.proxy.origin
+  }
+  config.lan = lan
+  return { config, settings, fixed }
 }

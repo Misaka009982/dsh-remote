@@ -7,9 +7,9 @@
   "type": "module",
   "main": "./plugin.js",
   "exports": { ".": "./plugin.js", "./client": "./client.js", "./package.json": "./package.json" },
-  "files": ["plugin.js", "client.js", "src/", "pages/", "relay/protocol.js", "cordis.patch.yml", "docs/", "NOTICE", "LICENSE"],
+  "files": ["plugin.js", "client.js", "src/", "pages/entry.js", "relay/protocol.js", "cordis.patch.yml", "docs/relay.md", "docs/scope.md", "NOTICE", "LICENSE"],
   "dependencies": { "ws": "8.22.0", "qrcode-generator": "2.0.4" },
   "dsh": { "client": { "platform": "web" }, "bundle": { "patch": "./cordis.patch.yml" } },
   "engines": { "node": ">=22.19" },
-  "scripts": { "test": "node --test", "relay": "node relay/index.js", "pair": "node relay/pair.js" }
+  "scripts": { "test": "node --test", "relay": "node relay/index.js" }
 }

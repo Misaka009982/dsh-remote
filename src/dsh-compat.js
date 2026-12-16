@@ -122,7 +122,7 @@ export function mount(ctx, config = {}) {
       disposed = true
       clearInterval(timer)
       remote.stop()
-      await Promise.allSettled([typeof remove === 'function' && remove(), remote.starting, remote.localStarting])
+      await Promise.allSettled([typeof remove === 'function' && remove(), remote.starting])
     }
   }, 'dsh-remote: 入口恢复、管理与授权生命周期')
 }

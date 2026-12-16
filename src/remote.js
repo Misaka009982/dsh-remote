@@ -1,313 +1,257 @@
-import { randomUUID } from 'node:crypto'
 import qrcode from 'qrcode-generator'
-import { Devices } from './devices.js'
-import { deviceStore, recordStore, startupStore } from './store.js'
-import { prepareEntries } from './settings.js'
-import { DirectConfigError } from './direct.js'
-import { requiresWebTls, startGateway, LOCAL_ADMIN_ORIGIN } from './gateway.js'
-import { lanOptions, localInterfaces, selectBindings } from './network.js'
+import { DirectConfigError, entryIps } from './direct.js'
+import { LOCAL_ADMIN_ORIGIN } from './gateway.js'
+import { checkSites, loadGroups, saveGroup } from './group-state.js'
+import { entryInterfaces, lanOptions, localInterfaces, selectBindings, wildcardLan, wildcardPort } from './network.js'
+import { createRuntime } from './runtime.js'
+import { prepareGroup } from './settings.js'
 
 export function reply(body, status = 200) {
   return Response.json(body, { status, headers: { 'cache-control': 'no-store' } })
 }
 
-function invitation(devices, entry) {
-  const link = `${entry}/#pair=${devices.open(entry)}`
+const failure = (error, status = 409) => reply({ error }, status)
+const conflict = () => failure('本组设置已变化，请刷新后重新核对。')
+
+function invitation(devices, active, confirmOnly) {
+  const entry = active.relayEntry
+  const path = active.standalone ? '/.well-known/dsh-remote/connect' : '/'
+  const params = new URLSearchParams({ host: active.fingerprint })
+  if (!confirmOnly) params.set('pair', devices.open(entry))
+  const link = `${entry}${path}#${params}`
   const qr = qrcode(0, 'M')
   qr.addData(link)
   qr.make()
-  return { link, image: qr.createDataURL(5), expires: devices.invitationExpires }
+  return { link, image: qr.createDataURL(5), expires: confirmOnly ? 0 : devices.invitationExpires }
+}
+
+function groupStatus(state, enabled, starting, notice) {
+  const { revision, fixed, editable, settings, storageError, stopFailed } = state
+  return { revision, fixed, editable, settings, storageError, stopFailed, enabled, starting: Boolean(starting),
+    restorePending: state.enabled && !enabled, notice: notice || state.notice }
 }
 
 export function createRemote(base, getUpstream, createPeer, { openLocal, writable = true } = {}) {
-  const fixed = Boolean(base.lan || base.proxy || base.relay)
-  let config = base, configured = false, preferences, settings, revision
-  let devices, startup, storageError
-  let active, starting, localActive, localStarting, saved, remoteGeneration = 0, localGeneration = 0
-  let notice = '', localNotice = '', stopFailed = false
+  const groups = loadGroups(base, writable)
+  const { lan, relay } = groups
+  const runtime = createRuntime(groups, getUpstream, createPeer, openLocal, manageLan)
+  const { local, network, reverse, tunnel } = runtime
+  let generation = 0
 
-  // 先检查新配置所需的存储，写入成功后再一次性切换。保存本身不创建监听或连接中继。
-  function configure(next, fields, id, persist = false) {
-    const ready = Boolean(next.deviceFile && (next.lan || next.proxy || next.relay) && (!requiresWebTls(next) || next.tls))
-    const nextStartup = ready ? startupStore(next, id) : undefined
-    const store = next.relay && next.deviceFile ? deviceStore(next.deviceFile) : undefined
-    const nextDevices = new Devices(createPeer, Date.now, store)
-    let bindings, warning = ''
-    try { bindings = nextStartup?.load() } catch {
-      warning = '启动记录不可用或入口配置已变化，请检查配置后重新开启。'
-    }
-    if (persist) preferences.save({ version: 1, revision: id, settings: fields })
-    config = next
-    configured = ready
-    settings = fields
-    revision = id
-    devices = nextDevices
-    startup = nextStartup
-    saved = persist ? undefined : bindings
-    notice = warning
-    if (persist) notice = ready ? '入口配置已保存，请核对后手动开启。' : '已保存，远程入口保持关闭。'
+  function entryStatus(currentIp) {
+    const config = lan.config.lan
+    const wildcard = wildcardLan(config)
+    return { currentIp, wildcard, port: wildcard ? wildcardPort(config) : undefined,
+      entryIps: config?.entryIps === undefined ? undefined : entryIps(config.entryIps),
+      revision: lan.revision, editable: lan.editable && !lan.stopFailed, enabled: Boolean(runtime.wildcard()) }
   }
 
-  try {
-    if (!fixed && base.deviceFile) preferences = recordStore(`${base.deviceFile}.settings.json`)
-    const record = preferences?.load()
-    if (record === undefined) configure(base, fixed ? undefined : {}, fixed ? undefined : randomUUID())
-    else {
-      if (record?.version !== 1 || typeof record.revision !== 'string' || !record.revision) throw new Error('入口配置格式错误')
-      const prepared = prepareEntries(base, record.settings)
-      configure(prepared.config, prepared.settings, record.revision)
-    }
-  } catch {
-    storageError = '无法读取入口配置或设备记录。请检查 deviceFile 的绝对路径、文件权限和格式，修复后重新加载插件。'
-  }
-
-  function stopRemote() {
-    remoteGeneration++
-    active?.close()
-    active = undefined
-    devices?.clear()
-  }
-
-  function stopLocal() {
-    localGeneration++
-    localActive?.close()
-    localActive = undefined
-  }
-
-  function stop() {
-    stopRemote()
-    stopLocal()
-  }
-
-  async function startLocal(upstream) {
-    const current = localGeneration
-    let gateway
-    try {
-      gateway = await openLocal(upstream)
-      if (current !== localGeneration || getUpstream().origin !== upstream.origin) {
-        gateway.close()
-        return
+  function status(upstream, missing, invite) {
+    const active = runtime.lanActive(), relayGateway = tunnel.active
+    const bindings = active?.bindings ?? []
+    const pending = active?.pendingBindings ?? []
+    const online = Boolean(active?.wildcard || bindings.length)
+    const localIps = localInterfaces()
+    let choices, lanError
+    if (lan.config.lan && !wildcardLan(lan.config.lan)) {
+      try { choices = lanOptions(lan.config.lan, localIps, Boolean(lan.config.tls)) } catch (error) {
+        lanError = error.code ? '请检查组网域名和端口。' : error.message
       }
-      localActive = gateway
-      localNotice = ''
+    }
+    const notice = network.error || (pending.length ? `等待网卡恢复：${pending.map(row => row.host).join('、')}` : '')
+    const devices = runtime.devices
+    return reply({ scope: 'admin', supported: !missing.length, missing, upstream: upstream.origin,
+      localOrigin: LOCAL_ADMIN_ORIGIN, localEnabled: Boolean(local.active), localNotice: local.error,
+      lan: { ...entryStatus(), ...groupStatus(lan, online, runtime.directTask, notice), configured: Boolean(lan.config.lan),
+        localIps, entryOptions: entryInterfaces(), choices, selected: lan.selection, bindings, lanError, hasTls: Boolean(base.tls),
+        failedProxy: lan.stopFailed && lan.failedProxy,
+        origins: active?.origins ?? [], proxy: reverse.active?.proxy, proxyOrigin: lan.config.proxy?.origin,
+        proxyPending: lan.proxyEnabled && !reverse.active, proxyNotice: reverse.error },
+      relay: { ...groupStatus(relay, Boolean(relayGateway), tunnel.task, tunnel.error), configured: Boolean(relay.config.relay),
+        relayEntry: relayGateway?.relayEntry, fingerprint: relayGateway?.fingerprint, nodes: relayGateway?.nodes ?? [],
+        remaining: devices?.remaining ?? 0, invitationExpires: devices?.invitationExpires ?? 0,
+        devices: devices?.list() ?? [], invite } })
+  }
+
+  function changeEntries(body, currentIp, response) {
+    if (body.revision !== lan.revision) return conflict()
+    if (!lan.editable || !wildcardLan(lan.config.lan) || lan.stopFailed || lan.switching || runtime.directTask) {
+      return failure('当前入口由文件管理、正在切换或不可写。')
+    }
+    if (Object.keys(body).some(key => !['action', 'group', 'revision', 'entryIps', 'all', 'confirmDisconnect'].includes(key))) {
+      return failure('这里只能保存入口 IP。', 400)
+    }
+    try {
+      if (body.all === true && body.entryIps !== undefined) return failure('请选择一种访问范围。', 400)
+      const ips = body.all === true ? undefined : entryIps(body.entryIps)
+      if (currentIp && ips && !ips.includes(currentIp) && body.confirmDisconnect !== true) {
+        return failure('保存后将断开当前入口，请确认保留的访问地址。')
+      }
+      const next = prepareGroup(base, 'lan', { ...lan.settings, entryIps: ips })
+      saveGroup(lan, next)
+      runtime.wildcard()?.update(ips, response)
     } catch (error) {
-      gateway?.close()
-      if (current !== localGeneration) return
-      localNotice = error.code === 'EADDRINUSE'
-        ? '本机隧道管理入口 127.0.0.1:3180 无法监听，请检查端口占用或 DSH 回源端口。'
-        : '本机隧道管理入口启动失败，请检查 DSH 回源地址和监听配置。'
+      if (error instanceof DirectConfigError) return failure(error.message, 400)
+      return failure('入口名单未能保存，请检查目录权限或其他实例的修改。', 500)
     }
   }
 
-  function disable() {
-    saved = undefined
-    stopRemote()
-    try {
-      startup?.save()
-      stopFailed = false
-      notice = ''
-    } catch {
-      stopFailed = true
-      notice = '入口已关闭，但关闭状态未保存，重启后可能重新开放。请检查目录权限和其他实例后再次关闭。'
-      return false
+  // 该入口不会调用宿主管理分派器，也不返回其他组的状态。
+  function manageLan(body, currentIp, response) {
+    if (body?.action === 'entries' && body.group === 'lan') {
+      const error = changeEntries(body, currentIp, response)
+      if (error) return error
+    } else if (body?.action !== 'status' || (body.group !== undefined && body.group !== 'lan')) {
+      return failure('内网仅可查看和修改入口 IP 名单。', 403)
     }
-    return true
+    return reply({ scope: 'lan', lan: entryStatus(currentIp) })
   }
 
-  function reportBindings(gateway) {
-    const pending = gateway.pendingBindings
-    notice = pending.length ? `等待恢复 ${pending.map(row => row.host).join('、')}，请检查组网连接和端口占用。` : ''
-  }
-
-  async function start(upstream, selected, remember) {
-    // 共用端口时只能向当前回源的管理监听注册反代，不能再抢占同一端口。
-    if (openLocal && config.proxy && (config.proxy.port ?? 3180) === 3180 && localActive?.upstream !== upstream.origin) {
-      notice = localNotice || '请等待本机管理入口就绪后再开启同机反代。'
-      return false
-    }
-    const current = remoteGeneration
-    let gateway
-    try {
-      starting = startGateway(config, upstream, devices, { requested: selected, restoring: !remember, localGateway: localActive })
-      gateway = await starting
-      if (current !== remoteGeneration || getUpstream().origin !== upstream.origin) {
-        gateway.close()
-        devices.clear()
-        return false
+  function configure(state, input) {
+    if (!state.editable || state.enabled || state.stopFailed) return failure('请先停用本组入口，并确认配置可写。')
+    // 仅提交反代域名时沿用原监听方式和名单。界面切换到仅反代时会明确提交空网卡列表。
+    const proxyOnly = state === lan && input && Object.hasOwn(input, 'proxyOrigin') && Object.keys(input).length === 1
+    if (proxyOnly) input = { ...lan.settings, proxyOrigin: input.proxyOrigin }
+    if (state === lan && lan.config.lan && input?.mode === 'all') {
+      const previous = lan.config.lan
+      const selected = !wildcardLan(previous)
+      // 切换模式时保留原来源限制。用户可以清空文本框或明确选择接受转发来源。
+      input = { ...input, allowIps: input.allowIps ?? lan.settings.allowIps,
+        legacySources: input.legacySources ?? (selected || previous.legacySources) }
+      if (input.allEntries === true) {
+        if (input.entryIps !== undefined) return failure('请选择一种访问范围。', 400)
+      } else if (input.entryIps === undefined) {
+        // 单独修改反代或来源配置时，不能将省略名单解释为解除入口限制。
+        const rows = previous.bindings ?? lan.selection
+        input.entryIps = selected ? rows.map(row => row.host).filter(host => !host.includes(':')) : previous.entryIps
       }
-      reportBindings(gateway)
-      if (!gateway.origins.length) {
-        gateway.close()
-        return false
-      }
-      if (remember) {
-        startup.save(gateway.bindings)
-        saved = gateway.bindings
-        stopFailed = false
-      }
-      active = gateway
-      return true
-    } catch (error) {
-      gateway?.close()
-      devices.clear()
-      if (current !== remoteGeneration) return false
-      if (error instanceof DirectConfigError) notice = error.message
-      else if (error.code === 'EADDRINUSE') notice = '所选 IP 的入口端口已占用，请检查 lan.port 或 proxy.port。'
-      else notice = '启动失败，请检查网卡、入口配置、证书和数据目录权限。'
-      return false
-    } finally { starting = undefined }
+      delete input.allEntries
+    }
+    const next = prepareGroup(base, state.group, input)
+    if (state === lan) {
+      if (lan.proxyEnabled && next.config.proxy?.origin !== lan.config.proxy?.origin) return failure('请先关闭同机反代再修改其站点。')
+      checkSites(next.config, relay.config)
+    } else {
+      checkSites(lan.config, next.config)
+      if (next.config.relay) runtime.loadDevices()
+    }
+    saveGroup(state, { ...next, selection: proxyOnly ? state.selection : [] })
+    state.notice = '设置已保存，请核对后手动开启。'
   }
 
-  async function restore(missing) {
-    if (missing.length || localStarting) return
-    let upstream
-    try { upstream = getUpstream() } catch {
-      localNotice = '等待 DSH Web 提供有效的本机地址和端口。'
-      return
+  function release(state, proxy) {
+    if (proxy) reverse.close()
+    else if (state === lan) runtime.stopLan()
+    else runtime.stopRelay()
+  }
+
+  async function disable(state, proxy, upstream, missing) {
+    const key = proxy ? 'proxyEnabled' : 'enabled'
+    state[key] = false
+    release(state, proxy)
+    try { saveGroup(state, { [key]: false }) } catch {
+      state.stopFailed = true
+      state.failedProxy = proxy
+      state.notice = '当前入口已停止，但关闭状态未保存，重启后可能重新开放。请检查目录权限和其他实例后重试。'
     }
-    if (openLocal && !localActive) {
-      const current = remoteGeneration
-      localStarting = startLocal(upstream).finally(() => { localStarting = undefined })
-      await localStarting
-      if (current !== remoteGeneration) return
+    if (state === lan && !missing.length) {
+      const current = generation
+      await runtime.directTask
+      if (current === generation) await runtime.restoreDirect(upstream)
     }
-    if (storageError || !saved || starting) return
-    if (active) {
-      if (!active.pendingBindings.length) return
-      const gateway = active
+    if (state.stopFailed) return failure(state.notice, 500)
+  }
+
+  async function enable(state, proxy, body, upstream, missing) {
+    if (missing.length) return failure(`宿主缺少 ${missing.join('、')}`)
+    if (state.stopFailed) return failure(state.notice)
+    const key = proxy ? 'proxyEnabled' : 'enabled'
+    const config = state.config
+    const target = proxy ? config.proxy : state === lan ? config.lan : config.relay
+    if (!target) return failure('请先保存该入口的配置。', 400)
+    if (proxy && openLocal && (target.port ?? 3180) === 3180 && local.active?.upstream !== upstream.origin) {
+      return failure(local.error || '请等待本机管理入口就绪。')
+    }
+    if (state[key]) return
+    checkSites(lan.config, relay.config)
+    let selection = state.selection
+    if (state === lan && !proxy && !wildcardLan(target)) {
       try {
-        starting = gateway.restoreBindings()
-        await starting
-        if (gateway === active) reportBindings(gateway)
-      } catch {
-        if (gateway === active) notice = '部分组网入口暂时无法恢复，请检查网卡和监听配置。'
-      } finally { starting = undefined }
-      return
+        const plan = lanOptions(target, localInterfaces(), Boolean(config.tls))
+        const selected = selectBindings(plan, body.hosts, body.interfaces)
+        selection = selected.map(({ name, host }) => ({ name, host }))
+      } catch (error) { return failure(error.code ? '请检查网卡和站点配置。' : error.message, 400) }
     }
-    await start(upstream, saved, false)
-  }
-
-  function sweep() {
-    devices?.sweep()
-    if (!localActive && !active) return
-    let upstream
-    try { upstream = getUpstream() } catch {
-      stopRemote()
-      stopLocal()
-      notice = '无法确认 DSH 地址，远程入口已关闭。'
-      localNotice = '无法确认 DSH 地址，本机隧道入口已关闭。'
-      return
+    const current = generation
+    const previous = state.selection
+    state.selection = selection
+    state[key] = true
+    if (state === lan) await runtime.restoreDirect(upstream, true)
+    else await runtime.restoreRelay(upstream)
+    if (!state[key] || current !== generation) {
+      state[key] = false
+      state.selection = previous
+      return failure('启动已取消。')
     }
-    if (localActive && localActive.upstream !== upstream.origin) {
-      stopLocal()
-      localNotice = 'DSH 回源地址已变化，正在等待本机隧道入口恢复。'
+    const opened = proxy ? reverse.active : state === lan ? runtime.lanActive() : tunnel.active
+    const error = state === relay ? tunnel.error : (proxy ? reverse.error : network.error) || local.error
+    if (opened) {
+      try {
+        saveGroup(state, { [key]: true, selection })
+        return
+      } catch { /* 保存失败必须回收刚打开的入口 */ }
     }
-    if (!active) return
-    try {
-      if (upstream.origin !== active.upstream) throw new Error('回源地址已更改')
-      if (!config.lan) return
-      const lost = active.checkBindings(localInterfaces())
-      if (lost.length) {
-        reportBindings(active)
-        if (!active.origins.length) stopRemote()
-      }
-    } catch {
-      stopRemote()
-      notice = '无法确认 DSH 地址或网卡状态，远程访问已关闭。'
-    }
+    state[key] = false
+    state.selection = previous
+    release(state, proxy)
+    if (state === lan && !proxy) await runtime.restoreDirect(upstream)
+    return failure(error || (opened ? '无法保存启动状态，已撤回此次开启。' : '启动失败，请检查端口和回源地址。'))
   }
 
   async function manage(body, upstream, missing) {
-    const { action, id, hosts, interfaces } = body ?? {}
-    if (action === 'start' && localStarting) {
-      const current = remoteGeneration
-      await localStarting
-      if (current !== remoteGeneration) return reply({ error: '启动已取消。' }, 409)
+    const { action, id, group } = body ?? {}
+    if (action === 'status') return status(upstream, missing)
+    if (group !== 'lan' && group !== 'relay') return failure('远程访问已分组，请刷新设置页后分别操作。')
+    const state = groups[group]
+    if (body.revision !== state.revision) return conflict()
+    if (state.storageError) return failure(state.storageError)
+    const proxy = action === 'startProxy' || action === 'stopProxy'
+    if (proxy && state !== lan) return failure('同机反代属于内网组。', 400)
+    const stopping = action === 'stop' || action === 'stopProxy'
+    if (state.stopFailed && (!stopping || state.failedProxy !== proxy)) return failure(state.notice)
+    if (state === lan && stopping && state.switching && state.switching !== (proxy ? 'proxy' : 'lan')) {
+      return failure('本组正在切换，请稍后重试。')
     }
-    if (action !== 'status' && action !== 'stop') {
-      if (storageError) return reply({ error: storageError }, 409)
-      if (starting) return reply({ error: '正在启动，请稍后重试' }, 409)
-    }
-    if (action === 'configure' || (action === 'start' && configured)) {
-      if (body.revision !== revision) return reply({ error: '入口配置已变更，请刷新后重新核对。' }, 409)
-    }
-    const editable = Boolean(preferences && writable && !storageError)
-    if (action === 'configure') {
-      if (!editable) return reply({ error: '入口由宿主配置管理或当前 profile 不可写。' }, 409)
-      if (active || saved || stopFailed) return reply({ error: '请先关闭远程访问或取消自动恢复，再保存配置。' }, 409)
-      try {
-        const prepared = prepareEntries(base, body.settings)
-        configure(prepared.config, prepared.settings, randomUUID(), true)
-      } catch (error) {
-        if (error instanceof DirectConfigError) return reply({ error: error.message }, 400)
-        return reply({ error: '未能保存入口，请检查数据目录权限、设备记录或其他运行实例。' }, 500)
+    if (!stopping && (state.switching || (state === lan ? runtime.directTask : tunnel.task))) return failure('本组正在切换，请稍后重试。')
+    let result, invite
+    try {
+      if (action === 'configure') result = configure(state, body.settings)
+      else if (action === 'entries' && state === lan) result = changeEntries(body)
+      else if (stopping) result = await disable(state, proxy, upstream, missing)
+      else if (action === 'start' || action === 'startProxy') {
+        state.switching = proxy ? 'proxy' : group
+        try { result = await enable(state, proxy, body, upstream, missing) }
+        finally { state.switching = undefined }
+      } else if (state !== relay) return failure('未知操作。', 400)
+      else if (action === 'open' || action === 'confirmHost') {
+        const active = tunnel.active
+        if (!active || active.relayEntry !== id || !active.fingerprint) return failure('请先开启对应的 Relay 入口。')
+        invite = invitation(runtime.devices, active, action === 'confirmHost')
+      } else if (action === 'approve') {
+        if (!tunnel.active || !runtime.devices?.approve(id)) return failure('申请已过期或不可用。')
+      } else if (action === 'revoke') {
+        if (!runtime.devices?.revoke(id)) return failure('设备不存在，请刷新列表。')
+      } else return failure('未知操作。', 400)
+    } catch (error) {
+      if (error instanceof DirectConfigError) return failure(error.message, 400)
+      if (action === 'revoke') {
+        await disable(relay, false, upstream, missing)
+        return failure(`删除未保存，Relay 已停止。修复设备文件后请重新删除。${relay.notice}`, 500)
       }
+      return failure('操作未完成，请检查本组配置、数据目录权限和其他实例。', 500)
     }
-    let lan, lanError, localIps, invite, enrollment
-    if (!active || action === 'stop') {
-      if (editable) localIps = localInterfaces()
-      if (config.lan) {
-        try {
-          lan = lanOptions(config.lan, localIps, Boolean(config.tls))
-          // 旧表单只保存了来源限制，无法还原上次选择时由用户重新勾选。
-          if (!lan.fixed) lan.selected = startup?.selection ?? (fixed ? undefined : [])
-        } catch (error) {
-          lanError = error.code ? '无法读取本机地址，请检查网卡或 lan.origin。' : error.message
-        }
-      }
-    }
-    switch (action) {
-      case 'status':
-      case 'configure': break
-      case 'start': {
-        if (active) break
-        if (!configured) return reply({ error: '请先保存入口配置，使用 HTTPS 时需指定证书。' }, 400)
-        if (missing.length) return reply({ error: `宿主缺少 ${missing.join('、')}` }, 409)
-        if (lanError) return reply({ error: lanError }, 400)
-        let selected
-        if (lan) {
-          try { selected = selectBindings(lan, hosts, interfaces) } catch (error) {
-            return reply({ error: error.message }, 400)
-          }
-        }
-        if (!await start(upstream, selected, true)) return reply({ error: notice || '启动已取消或回源已变更。' }, 409)
-        break
-      }
-      case 'stop':
-        if (!disable()) return reply({ error: notice }, 500)
-        break
-      case 'enroll':
-        try { enrollment = active?.enroll(id) } catch { return reply({ error: '节点已就绪或已停止。' }, 409) }
-        if (!enrollment) return reply({ error: '请先开启并选择可登记的中继。' }, 409)
-        break
-      case 'open':
-        if (!active?.relayEntry || active.relayEntry !== id) return reply({ error: '仅已开启的 Relay 入口支持浏览器配对。' }, 409)
-        invite = invitation(devices, id)
-        break
-      case 'approve':
-      case 'revoke':
-        try {
-          if (action === 'approve') {
-            if (!active?.relayEntry || !devices.approve(id)) return reply({ error: '申请已过期或不可用' }, 409)
-          } else devices.revoke(id)
-        } catch {
-          if (action === 'revoke') {
-            disable()
-            return reply({ error: `删除未保存，远程入口已关闭。请检查设备文件权限和其他运行实例，重新删除设备后再开启。${notice}` }, 500)
-          }
-          return reply({ error: '未能批准设备，请检查设备文件权限和其他运行实例。' }, 500)
-        }
-        break
-      default: return reply({ error: '未知操作' }, 400)
-    }
-    return reply({ enabled: Boolean(active), configured, supported: !missing.length, missing, upstream: upstream.origin,
-      restorePending: Boolean(saved && !active), stopFailed, starting: Boolean(starting), relayEntry: active?.relayEntry, proxy: active?.proxy,
-      localOrigin: LOCAL_ADMIN_ORIGIN, localEnabled: Boolean(localActive), localNotice,
-      fixed, editable, settings, revision, localIps, hasDeviceFile: Boolean(base.deviceFile), hasTls: Boolean(base.tls),
-      storageError, lan, lanError, notice, bindings: active?.bindings ?? [], origins: active?.origins ?? [], nodes: active?.nodes ?? [],
-      remaining: devices?.remaining ?? 0, invitationExpires: devices?.invitationExpires ?? 0, devices: devices?.list() ?? [], invite, enrollment })
+    return result ?? status(upstream, missing, invite)
   }
-  return { manage, stop, sweep, restore, get starting() { return starting }, get localStarting() { return localStarting },
-    authenticate(headers) { if (active) return devices.authenticate(headers) },
-  }
+  return { manage, restore: runtime.restore, sweep: runtime.sweep, authenticate: runtime.authenticate,
+    stop() { generation++; runtime.stop() }, get starting() { return Promise.allSettled(runtime.tasks) } }
 }
